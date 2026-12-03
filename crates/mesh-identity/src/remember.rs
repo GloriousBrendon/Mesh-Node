@@ -70,6 +70,21 @@ pub fn is_kept(path: &Path) -> bool {
     marker(path).is_file()
 }
 
+/// Drops what "keep unlocked" kept for the keystore at `path`, without
+/// opening it: for a keystore that's about to be deleted while locked.
+/// The keyring's entry goes if it can; the marker goes either way.
+pub fn forget_kept(path: &Path) {
+    forget_kept_in(&OsKeyring, path);
+}
+
+pub(crate) fn forget_kept_in(vault: &dyn Vault, path: &Path) {
+    let marker = marker(path);
+    if let Ok(name) = fs::read_to_string(&marker) {
+        let _ = vault.delete(name.trim());
+        let _ = fs::remove_file(&marker);
+    }
+}
+
 impl Keystore {
     /// Turns "keep unlocked on this device" on or off.
     pub fn keep_unlocked(&self, on: bool) -> Result<(), KeystoreError> {
