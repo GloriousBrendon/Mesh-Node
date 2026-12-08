@@ -35,9 +35,28 @@ pub(super) fn mime_of(name: &str) -> &'static str {
         Some("txt") => "text/plain",
         Some("mp4") => "video/mp4",
         Some("mp3") => "audio/mpeg",
+        Some("ogg" | "opus" | "oga") => "audio/ogg",
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+/// A file's type with what the app says it is (`kind`: a voice note, a
+/// sticker) as its parameters, `audio/ogg; voice; ms=1200`. Versions that
+/// don't know a kind see the plain type (they read up to the `;`, or
+/// show it as a file). Refused unless the kind is short printable ASCII.
+pub(super) fn mime_with(mime: &str, kind: Option<&String>) -> Result<String, Fail> {
+    let Some(kind) = kind.filter(|k| !k.is_empty()) else {
+        return Ok(mime.to_owned());
+    };
+    let full = format!("{mime}; {kind}");
+    if full.len() > mesh_dm::event::MAX_NAME || !kind.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Err(Fail(
+            "bad-args",
+            "a file's kind is short printable ASCII".into(),
+        ));
+    }
+    Ok(full)
 }
 
 /// A chunk request: the file's hash and the chunk's number.
@@ -229,7 +248,7 @@ impl Helper {
         let blobs = self.blobs()?;
         match func {
             "dmSendFile" => {
-                let attachment = self.keep_attachment(arg(1)?, args.get(2), at)?;
+                let attachment = self.keep_attachment(arg(1)?, args.get(2), args.get(3), at)?;
                 let body = Body::Text {
                     text: String::new(),
                     reply_to: None,
@@ -276,6 +295,7 @@ impl Helper {
         &self,
         source: &str,
         preview: Option<&String>,
+        kind: Option<&String>,
         at: Where,
     ) -> Result<Attachment, Fail> {
         let blobs = self.blobs()?;
@@ -283,6 +303,7 @@ impl Helper {
         let name = (source.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let mime = mime_with(mime_of(&name), kind)?;
         let (key, hash, size) = blobs.add_file(source, at).map_err(|e| {
             let too_big = e.get_ref().and_then(|e| e.downcast_ref::<BlobError>());
             let kind = if too_big == Some(&BlobError::TooBig) {
@@ -302,7 +323,7 @@ impl Helper {
             key,
             hash,
             size,
-            mime: mime_of(&name).to_owned(),
+            mime,
             name,
             preview,
         })
@@ -422,6 +443,19 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file's kind rides in its type's parameters, checked.
+    #[test]
+    fn kinds_ride_in_the_type() {
+        let voice = "voice; ms=1200".to_string();
+        assert_eq!(
+            mime_with("audio/ogg", Some(&voice)).ok().unwrap(),
+            "audio/ogg; voice; ms=1200"
+        );
+        assert_eq!(mime_with("image/png", None).ok().unwrap(), "image/png");
+        assert!(mime_with("image/png", Some(&"a\nb".to_string())).is_err());
+        assert!(mime_with("image/png", Some(&"x".repeat(300))).is_err());
+    }
 
     /// A deleted message takes every one of its files with it (D13).
     #[test]

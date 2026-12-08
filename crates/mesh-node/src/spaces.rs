@@ -2047,7 +2047,8 @@ impl Helper {
                     return Err(not_allowed());
                 }
                 // ponytail: kept under the Space's ID as a group's would be; a Where::Space if blobs need telling apart.
-                let file = self.keep_attachment(arg(2)?, args.get(3), Where::Group(space))?;
+                let file =
+                    self.keep_attachment(arg(2)?, args.get(3), args.get(4), Where::Group(space))?;
                 let body = SpaceBody::Post {
                     channel,
                     text: String::new(),
@@ -2117,7 +2118,7 @@ impl Helper {
                             preview: None,
                         };
                         check_card(&display, Some(&probe), &line).map_err(bad)?;
-                        let file = self.keep_attachment(path, None, Where::Group(space))?;
+                        let file = self.keep_attachment(path, None, None, Where::Group(space))?;
                         check_card(&display, Some(&file), &line).map_err(bad)?;
                         Some(file)
                     }
