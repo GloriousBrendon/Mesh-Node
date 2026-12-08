@@ -15,6 +15,8 @@
 //! frame.scaled(max_width) -> Frame
 //! H264Encoder::new(fps, bitrate_bps)?.encode(&frame, force_keyframe) -> Result<Vec<u8>>  // Annex B
 //! H264Decoder::new()?.decode(annex_b) -> Result<Option<Frame>>, .feed(annex_b) -> Result<()>
+//! ShareAudio::start(source_id, exclude_pid) -> Result<ShareAudio>   // a share's sound
+//! share_audio.recv_timeout(timeout) -> Result<Option<Vec<i16>>>     // 20 ms, 48 kHz stereo
 //! ```
 //!
 //! Capture runs on its own thread and keeps at most two frames waiting: a slow consumer gets the
@@ -52,6 +54,9 @@ mod sys {
     }
     pub fn open_source(_: &str, _: Opts) -> Result<Box<dyn Grab>> {
         bail!("screen capture isn't supported on this platform")
+    }
+    pub fn open_share_audio(_: &str, _: u32) -> Result<Box<dyn Listen>> {
+        bail!("sharing sound isn't supported on this platform")
     }
 }
 
@@ -159,6 +164,87 @@ impl Capture {
 }
 
 impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A share's sound rate, and a block of it: 20 ms of interleaved stereo `i16`.
+pub const SHARE_RATE: u32 = 48_000;
+pub const SHARE_BLOCK: usize = SHARE_RATE as usize / 50 * 2;
+
+/// The sound that goes with a screen or window share, as it plays; dropping it stops it.
+///
+/// Leaves out a process (and its children): whatever plays a call's own sound, so the
+/// people in the call don't hear themselves come back through the share.
+pub struct ShareAudio {
+    blocks: Receiver<Vec<i16>>,
+    stop: Arc<AtomicBool>,
+}
+
+/// What a sound-sharing thread pulls from (built on that thread).
+pub(crate) trait Listen {
+    /// Appends what's played since (48 kHz interleaved stereo), waiting up to about 100 ms
+    /// for some; nothing when it's quiet. An error ends it.
+    fn listen(&mut self, into: &mut Vec<i16>) -> Result<()>;
+}
+
+impl ShareAudio {
+    /// The sound for sharing `source` ([`SourceInfo::id`]), leaving out process `exclude` and
+    /// its children. Windows: a window's own app's sound, or for a screen everything playing.
+    /// Linux: everything playing either way (the desktop's picker doesn't say which app).
+    pub fn start(source: &str, exclude: u32) -> Result<ShareAudio> {
+        let source = source.to_owned();
+        let (tx, blocks) = sync_channel(25);
+        let (ready_tx, ready) = sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::Builder::new()
+            .name("mesh-media share sound".into())
+            .spawn(move || {
+                let mut listen = match sys::open_share_audio(&source, exclude) {
+                    Ok(l) => {
+                        let _ = ready_tx.send(Ok(()));
+                        l
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let mut pending = Vec::new();
+                while !stopped.load(Ordering::Relaxed) {
+                    if let Err(e) = listen.listen(&mut pending) {
+                        log::warn!("sharing sound ended: {e:#}");
+                        break;
+                    }
+                    while pending.len() >= SHARE_BLOCK {
+                        let block: Vec<i16> = pending.drain(..SHARE_BLOCK).collect();
+                        // A slow reader loses the newest block rather than falling behind.
+                        if let Err(TrySendError::Disconnected(_)) = tx.try_send(block) {
+                            return;
+                        }
+                    }
+                }
+            })?;
+        ready
+            .recv()
+            .map_err(|_| anyhow!("the sound-sharing thread died"))??;
+        Ok(ShareAudio { blocks, stop })
+    }
+
+    /// The next 20 ms, waiting up to `timeout` (`Ok(None)`); `Err` once it has ended.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Vec<i16>>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.blocks.recv_timeout(timeout) {
+            Ok(block) => Ok(Some(block)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(anyhow!("sharing sound ended")),
+        }
+    }
+}
+
+impl Drop for ShareAudio {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }

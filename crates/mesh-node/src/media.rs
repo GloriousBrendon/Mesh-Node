@@ -29,6 +29,9 @@ pub type VideoInbox = std::sync::mpsc::Sender<([u8; 32], Vec<u8>)>;
 
 /// A datagram's first byte: call media (C2).
 pub const MEDIA: u8 = 1;
+/// A screen share's sound: laid out as voice is, stereo Opus (PLAN-video
+/// Task 6).
+pub const SHARE_SOUND: u8 = 3;
 /// Voice quality (SPEC-voice-quality): Opus's bitrate, Standard (32 kb/s,
 /// calls Q6) by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,6 +167,10 @@ struct Shared {
     /// Where video datagrams go (SPEC-video), while there's video.
     #[cfg(feature = "video")]
     video: Mutex<Option<VideoInbox>>,
+    /// Screen shares' sound, by device (SPEC-video, PLAN Task 6): mixed in,
+    /// never counted as speaking.
+    #[cfg(feature = "video")]
+    shares: Mutex<HashMap<[u8; 32], Jitter>>,
 }
 
 impl Shared {
@@ -193,6 +200,8 @@ impl Shared {
             volumes: Mutex::new(HashMap::new()),
             #[cfg(feature = "video")]
             video: Mutex::new(None),
+            #[cfg(feature = "video")]
+            shares: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -741,7 +750,7 @@ async fn test(
 
 /// Parses a media datagram: its call and sequence number, and the Opus.
 pub fn parse(datagram: &[u8]) -> Option<([u8; 8], u32, &[u8])> {
-    if datagram.len() < 13 || datagram[0] != MEDIA {
+    if datagram.len() < 13 || !matches!(datagram[0], MEDIA | SHARE_SOUND) {
         return None;
     }
     let call = datagram[1..9].try_into().ok()?;
@@ -780,6 +789,12 @@ async fn receive(
         if drop > 0 && (n.wrapping_mul(37) % 100) < u32::from(drop) {
             continue;
         }
+        #[cfg(feature = "video")]
+        let mut buffers = match datagram[0] {
+            SHARE_SOUND => lock(&shared.shares),
+            _ => lock(&jitter),
+        };
+        #[cfg(not(feature = "video"))]
         let mut buffers = lock(&jitter);
         if let std::collections::hash_map::Entry::Vacant(e) = buffers.entry(device) {
             let Ok(decoder) = Decoder::new(SAMPLE_RATE, Channels::Mono) else {
@@ -841,17 +856,18 @@ async fn mix(
     loop {
         tick.tick().await;
         let now = Instant::now();
-        let frames: Vec<([u8; 32], Vec<i16>)> = {
-            let mut buffers = lock(&jitter);
-            let peers = lock(&shared.peers).clone();
+        let peers = lock(&shared.peers).clone();
+        let pop = |buffers: &mut HashMap<[u8; 32], Jitter>| -> Vec<([u8; 32], Vec<i16>)> {
             buffers.retain(|d, _| peers.contains(d));
             (buffers.iter_mut())
                 .filter_map(|(d, j)| j.pop().map(|f| (*d, f)))
                 .collect()
         };
+        let mut frames = pop(&mut lock(&jitter));
+        let voices = frames.len();
         {
             let mut s = lock(&us);
-            for (device, frame) in &frames {
+            for (device, frame) in &frames[..voices] {
                 if rms(frame) > SPEAKING_RMS {
                     s.last_loud.insert(*device, now);
                 }
@@ -864,6 +880,8 @@ async fn mix(
                 speaking(who);
             }
         }
+        #[cfg(feature = "video")]
+        frames.extend(pop(&mut lock(&shared.shares)));
         if frames.is_empty() || shared.deafened.load(Ordering::Relaxed) {
             continue;
         }

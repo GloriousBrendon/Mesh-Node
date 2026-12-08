@@ -3005,6 +3005,7 @@ dependencies = [
  "pipewire",
  "v4l",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

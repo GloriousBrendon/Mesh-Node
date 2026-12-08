@@ -22,6 +22,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # the OS's own APIs, through the `windows` crate cpal already pulls in, rather than a capture
 # crate on top.
 [target.'cfg(windows)'.dependencies]
+# `#[implement]` (a share's sound: process loopback's completion handler) names it directly.
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics",
@@ -38,9 +40,13 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Storage_Xps",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
