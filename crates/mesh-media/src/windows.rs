@@ -251,7 +251,7 @@ impl Canvas {
         }
         let len = (self.w * self.h * 4) as usize;
         let mut rgba = unsafe { std::slice::from_raw_parts(self.bits, len) }.to_vec();
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }
@@ -882,7 +882,7 @@ impl Cam {
                 let _ = buffer.Unlock();
             }
         }
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }

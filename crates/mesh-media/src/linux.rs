@@ -164,7 +164,10 @@ pub fn open_source(_id: &str, opts: Opts) -> Result<Box<dyn Grab>> {
             let (dw, dh) = fit(w as u32, h as u32, opts.max_width);
             let mut rgba = shrink(bytes, pitch, (w, h), (dw as usize, dh as usize));
             if !bgr {
-                rgba.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+                rgba.as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(|px| px.swap(0, 2));
             }
             shared.newest = Some(Frame {
                 width: dw,
@@ -427,7 +430,7 @@ fn yuyv_to_rgba(yuyv: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(w * h * 4);
-    for q in yuyv[..row * h].chunks_exact(4) {
+    for q in yuyv[..row * h].as_chunks::<4>().0.iter() {
         let (u, v) = (q[1] as i32 - 128, q[3] as i32 - 128);
         for y in [q[0], q[2]] {
             let c = 298 * (y as i32 - 16);

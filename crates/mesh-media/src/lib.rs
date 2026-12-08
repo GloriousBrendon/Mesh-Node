@@ -228,7 +228,7 @@ pub(crate) fn shrink(
     let (mut out, mut sum, mut rows) = (Vec::with_capacity(dw * dh * 4), vec![0u32; dw * 3], 0u32);
     for y in 0..sh {
         let line = &bgra[y * pitch..y * pitch + sw * 4];
-        for (px, &c) in line.chunks_exact(4).zip(&cols) {
+        for (px, &c) in line.as_chunks::<4>().0.iter().zip(&cols) {
             let s = &mut sum[c * 3..c * 3 + 3];
             s[0] += px[2] as u32;
             s[1] += px[1] as u32;
@@ -236,7 +236,7 @@ pub(crate) fn shrink(
         }
         rows += 1;
         if y + 1 == sh || (y + 1) * dh / sh != y * dh / sh {
-            for (s, &w) in sum.chunks_exact(3).zip(&widths) {
+            for (s, &w) in sum.as_chunks::<3>().0.iter().zip(&widths) {
                 let n = (w * rows).max(1);
                 out.extend_from_slice(&[(s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8, 255]);
             }
@@ -480,10 +480,17 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .expect("a frame");
-        assert!(frame.width <= 1280 && frame.width % 2 == 0 && frame.height % 2 == 0);
+        assert!(
+            frame.width <= 1280 && frame.width.is_multiple_of(2) && frame.height.is_multiple_of(2)
+        );
         assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
         assert!(
-            frame.rgba.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]),
+            frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[..3] != [0, 0, 0]),
             "an all-black screen"
         );
         assert!(
@@ -531,9 +538,16 @@ mod tests {
             .map_while(|_| capture.recv_timeout(Duration::from_secs(10)).unwrap())
             .collect();
         let frame = frames.last().expect("a frame");
-        assert!(frame.width <= 1280 && frame.width % 2 == 0 && frame.height % 2 == 0);
         assert!(
-            frame.rgba.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]),
+            frame.width <= 1280 && frame.width.is_multiple_of(2) && frame.height.is_multiple_of(2)
+        );
+        assert!(
+            frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[..3] != [0, 0, 0]),
             "an all-black screen"
         );
         let fps = (frames.len() - 1) as f64 / frame.at.duration_since(frames[0].at).as_secs_f64();
