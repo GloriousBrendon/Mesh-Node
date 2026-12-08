@@ -3011,6 +3011,7 @@ dependencies = [
 name = "mesh-node"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "cpal",
  "image",
@@ -3018,6 +3019,7 @@ dependencies = [
  "mesh-dm",
  "mesh-e2ee",
  "mesh-identity",
+ "mesh-media",
  "mesh-transport",
  "nnnoiseless",
  "opus",

@@ -26,12 +26,17 @@ nnnoiseless = { workspace = true, optional = true }
 sonora = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 symphonia = { workspace = true, optional = true }
+# Calls' video (SPEC-video V8): capture and H.264, and frames to Aflos as base64 JPEG.
+mesh-media = { path = "../mesh-media", optional = true }
+base64 = { version = "0.22", optional = true }
 
 [features]
-default = ["audio", "profile-media"]
+default = ["audio", "video", "profile-media"]
 # Calls' audio (SPEC-calls C4). The seed's image builds without it: no ALSA
 # or CMake there, and a seed makes no calls.
 audio = ["dep:cpal", "dep:opus", "dep:nnnoiseless", "dep:sonora"]
+# Calls' video (SPEC-video): cameras and screens, on top of calls' audio.
+video = ["audio", "dep:mesh-media", "dep:base64"]
 # Decoding friends' profile pictures and songs (SPEC-profile PR8). The seed
 # shows no profiles, so its image builds without it.
 profile-media = ["dep:image", "dep:symphonia", "dep:opus"]

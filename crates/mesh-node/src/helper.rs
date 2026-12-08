@@ -954,6 +954,7 @@ impl Helper {
                 || matches!(
                     f,
                     "audioTest"
+                        | "videoSources"
                         | "fxChain"
                         | "fxRestart"
                         | "fxEdit"

@@ -55,6 +55,8 @@ mod processing;
 mod routing;
 mod saved;
 mod seed;
+#[cfg(feature = "video")]
+mod video;
 
 use mesh_transport::{MeshAddr, RelayUrl, Relays};
 use std::path::PathBuf;
