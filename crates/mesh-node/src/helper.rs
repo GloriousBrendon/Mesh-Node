@@ -701,6 +701,7 @@ impl Helper {
                 self.emit_identity();
             }
             "idRemove" => self.remove_identity(arg(0)?).await?,
+            "idForget" => self.forget_identity()?,
             "idChangePassword" => {
                 self.unlocked()?
                     .change_password(arg(0)?, arg(1)?, arg(2)?)?;
@@ -2421,6 +2422,33 @@ impl Helper {
         self.store = None;
         self.link = None;
         self.stop_net().await;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        remove_except(dir, &["fx"])
+            .map_err(|e| Fail("io", format!("couldn't remove everything: {e}")))?;
+        self.emit_identity();
+        std::process::exit(0);
+    }
+
+    /// `idForget`: deletes this device's copy of an identity that's locked,
+    /// with no password: for someone who can't open it any more. Whoever
+    /// can run this could delete the files by hand, so it gives nothing
+    /// away. Unlocked, `idRemove` (with the password) is the way. Ends the
+    /// process like `idRemove`.
+    fn forget_identity(&mut self) -> Result<(), Fail> {
+        if self.store.is_some() {
+            return Err(Fail(
+                "unlocked",
+                "this identity is open: remove it from Your ID, with its password".to_owned(),
+            ));
+        }
+        if !Keystore::exists(&self.path) {
+            return Err(Fail(
+                "not-found",
+                "there's no identity on this device".to_owned(),
+            ));
+        }
+        mesh_identity::forget_kept(&self.path);
+        self.link = None;
         let dir = self.path.parent().unwrap_or(Path::new("."));
         remove_except(dir, &["fx"])
             .map_err(|e| Fail("io", format!("couldn't remove everything: {e}")))?;

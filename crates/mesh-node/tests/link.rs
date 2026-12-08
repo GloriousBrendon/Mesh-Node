@@ -111,6 +111,16 @@ fn a_new_device_links_with_a_code() {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
+    // Locked, the laptop opens again with its own password, not the desk's.
+    let locked = laptop.expect("idLock", &[], "meshIdentity");
+    assert_eq!(locked["state"], "locked", "{locked}");
+    let err = laptop.expect("idUnlock", &["alice", PASSWORD], "meshError");
+    assert_eq!(err["kind"], "cannot-unlock", "{err}");
+    let again = laptop.expect("idUnlock", &["alice", LAPTOP_PASSWORD], "meshIdentity");
+    assert_eq!(again["state"], "unlocked", "{again}");
+    assert_eq!(laptop.event().0, "meshCodes");
+    laptop.net_state("online");
+
     // The code is spent: nobody else links with it.
     let mut other = start(&dirs[4], &relay, &ticket);
     let err = other.expect("linkJoin", &[&code, "Another"], "meshError");
