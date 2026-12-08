@@ -39,6 +39,8 @@ pub struct Message<'a> {
     /// Each emoji and who reacted with it, both sorted.
     pub reactions: Vec<(&'a str, Vec<Person>)>,
     pub late: bool,
+    /// Pinned (SPEC-pins).
+    pub pinned: bool,
 }
 
 /// What became of an event.
@@ -120,6 +122,8 @@ struct Folded {
     linked: Vec<EventId>,
     /// (person, emoji) → the newest reaction's position and whether it's on.
     reactions: HashMap<(Person, String), (Position, bool)>,
+    /// The newest pin or unpin's position, and whether it pins (PN2).
+    pin: Option<(Position, bool)>,
 }
 
 impl Chat {
@@ -218,11 +222,13 @@ impl Chat {
             Body::Edit { target, .. }
             | Body::Delete { target, .. }
             | Body::React { target, .. }
+            | Body::Pin { target, .. }
                 if self.deleted.contains(target) =>
             {
                 true
             }
             Body::Edit { target, .. } => author(target).is_some_and(|a| a != from.person),
+            Body::Pin { .. } => !self.may_pin(from),
             Body::Delete { target, everyone } => {
                 author(target).is_some_and(|a| !self.may_delete(from, a, *everyone))
             }
@@ -249,6 +255,12 @@ impl Chat {
             }
             _ => false,
         }
+    }
+
+    /// Anyone in a DM pins; in a Space, a moderator (SPEC-pins PN3). A
+    /// Space always has one (its owner), a DM none.
+    fn may_pin(&self, by: &Sender) -> bool {
+        self.moderators.is_empty() || self.moderators.contains(&by.person)
     }
 
     /// Only the author (or, in a Space, a moderator) deletes for everyone;
@@ -312,7 +324,8 @@ impl Chat {
             }
             Body::Edit { target, .. }
             | Body::Delete { target, .. }
-            | Body::React { target, .. } => {
+            | Body::React { target, .. }
+            | Body::Pin { target, .. } => {
                 if self.folded.contains_key(&target) {
                     self.fold(target, id);
                 } else if self.deleted.contains(&target) {
@@ -352,6 +365,13 @@ impl Chat {
                 let newer = folded.reactions.get(&key).is_none_or(|(old, _)| at > *old);
                 if newer && !(on && full) {
                     folded.reactions.insert(key, (at, on));
+                }
+            }
+            Body::Pin { on, .. } if self.may_pin(&by) => {
+                let folded = self.folded.get_mut(&target).expect("folded");
+                folded.linked.push(id);
+                if folded.pin.is_none_or(|(old, _)| at > old) {
+                    folded.pin = Some((at, on));
                 }
             }
             Body::Delete { everyone, .. } if self.may_delete(&by, author, everyone) => {
@@ -463,6 +483,7 @@ impl Chat {
                 attachments,
                 reactions: reactions.into_iter().collect(),
                 late: self.late.contains(id),
+                pinned: folded.pin.is_some_and(|(_, on)| on),
             })
         };
         self.shown
@@ -915,6 +936,38 @@ mod tests {
         assert_eq!(chat.take(BOB, delete(2, 20, 1, false), NOW), Taken::Ignored);
         assert_eq!(chat.take(mine, delete(3, 30, 1, false), NOW), Taken::Shown);
         assert!(chat.messages().is_empty());
+    }
+
+    /// SPEC-pins: the newest pin wins; in a Space only a moderator's counts.
+    #[test]
+    fn pins_fold_and_spaces_limit_who() {
+        let pin = |id: u8, seq: u64, on: bool| {
+            body(
+                id,
+                seq,
+                Body::Pin {
+                    target: [1; 16],
+                    on,
+                },
+            )
+        };
+        let pinned = |chat: &Chat| chat.messages()[0].pinned;
+        let mut chat = Chat::new(ME);
+        chat.take(ALICE, text(1, 10, 1), NOW);
+        chat.take(BOB, pin(2, 20, true), NOW);
+        assert!(pinned(&chat));
+        chat.take(ALICE, pin(3, 15, false), NOW); // older: loses
+        assert!(pinned(&chat));
+        chat.take(ALICE, pin(4, 30, false), NOW);
+        assert!(!pinned(&chat));
+        // A Space: Bob is a member, Alice an admin.
+        let mut space = Chat::new(ME);
+        space.set_moderators(HashSet::from([ALICE.person]));
+        space.take(BOB, text(1, 10, 1), NOW);
+        assert_eq!(space.take(BOB, pin(2, 20, true), NOW), Taken::Ignored);
+        assert!(!pinned(&space));
+        space.take(ALICE, pin(3, 30, true), NOW);
+        assert!(pinned(&space));
     }
 
     #[test]

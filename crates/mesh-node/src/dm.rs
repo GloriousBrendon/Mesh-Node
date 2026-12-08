@@ -92,6 +92,7 @@ pub(super) fn shown_json(m: &mesh_dm::history::Shown, sent: bool) -> Value {
         "attachments": attachments,
         "reactions": reactions,
         "late": m.late,
+        "pinned": m.pinned,
         "time": m.time,
         "sent": sent,
     })
@@ -453,6 +454,20 @@ impl Helper {
         Ok(())
     }
 
+    /// `meshPins`: a chat's pinned messages, newest first, from this
+    /// device's store (SPEC-pins PN4).
+    fn emit_pins(&mut self, at: &Where) -> Result<(), Fail> {
+        let history = self.dm.as_mut().ok_or_else(|| dm_fail("not open"))?;
+        // ponytail: reads the whole chat to look; keep an index of pins if chats grow huge.
+        let (all, _) = (history.page(at, None, usize::MAX, unix_now() * 1000)).map_err(dm_fail)?;
+        let events: Vec<Value> = (all.iter().rev())
+            .filter(|m| m.pinned)
+            .map(|m| shown_json(m, false))
+            .collect();
+        emit("meshPins", json!({ "id": chat_text(at), "events": events }));
+        Ok(())
+    }
+
     /// `meshDmChats`: every chat, newest activity first.
     pub(super) fn emit_chats(&mut self) -> Result<(), Fail> {
         let now = unix_now() * 1000;
@@ -662,6 +677,18 @@ impl Helper {
                     on: arg(2)? == "true",
                 };
                 self.dm_send_body(&at, body)
+            }
+            "dmPin" => {
+                let (at, target) = self.dm_event(arg(0)?, false)?;
+                let body = Body::Pin {
+                    target,
+                    on: arg(1)? == "true",
+                };
+                self.dm_send_body(&at, body)
+            }
+            "dmPins" => {
+                let at = self.dm_chat(arg(0)?)?;
+                self.emit_pins(&at)
             }
             "dmRead" => {
                 let at = self.dm_chat(arg(0)?)?;
