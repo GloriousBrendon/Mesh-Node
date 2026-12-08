@@ -129,6 +129,18 @@ pub enum SpaceBody {
         target: EventId,
         on: bool,
     },
+    /// A vote in a poll (SPEC-polls). Last, as `Body::Vote`.
+    Vote {
+        channel: ChannelId,
+        target: EventId,
+        choices: Vec<u8>,
+    },
+    /// What a line's author attaches to it. Last, as `Body::Extra`.
+    Extra {
+        channel: ChannelId,
+        target: EventId,
+        extra: crate::event::Extra,
+    },
 }
 
 /// A change to a Space, naming the change it follows (S7).
@@ -408,6 +420,8 @@ impl SpaceEvent {
                 }
                 _ => {}
             },
+            SpaceBody::Vote { choices, .. } => crate::event::check_choices(choices)?,
+            SpaceBody::Extra { extra, .. } => crate::event::check_extra(extra)?,
             SpaceBody::Delete { .. } | SpaceBody::Read { .. } | SpaceBody::Pin { .. } => {}
         }
         Ok(())

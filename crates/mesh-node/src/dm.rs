@@ -58,6 +58,42 @@ pub(super) fn chat_text(at: &Where) -> String {
     }
 }
 
+/// A poll's message (its question and options as text, for versions
+/// without polls) and its extra (SPEC-polls PL1), checked.
+pub(super) fn poll(
+    question: &str,
+    multi: bool,
+    options: &[String],
+) -> Result<(String, mesh_dm::event::Extra), Fail> {
+    let extra = mesh_dm::event::Extra::Poll {
+        question: question.to_owned(),
+        options: options.to_vec(),
+        multi,
+    };
+    mesh_dm::event::check_extra(&extra).map_err(|e| Fail("bad-args", e.to_string()))?;
+    let mut text = format!("📊 {question}");
+    for o in options {
+        text.push_str("\n• ");
+        text.push_str(o);
+    }
+    Ok((text, extra))
+}
+
+/// A vote's choices from `0,2` (empty takes it back).
+pub(super) fn choices(list: &str) -> Result<Vec<u8>, Fail> {
+    let bad = || {
+        Fail(
+            "bad-args",
+            "choices are option numbers, like 0,2".to_owned(),
+        )
+    };
+    let choices: Vec<u8> = (list.split(',').map(str::trim).filter(|c| !c.is_empty()))
+        .map(|c| c.parse().map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    mesh_dm::event::check_choices(&choices).map_err(|_| bad())?;
+    Ok(choices)
+}
+
 fn person_text(p: &[u8; 32]) -> String {
     MeshId::from_bytes(p)
         .map(|p| p.to_string())
@@ -93,6 +129,15 @@ pub(super) fn shown_json(m: &mesh_dm::history::Shown, sent: bool) -> Value {
         "reactions": reactions,
         "late": m.late,
         "pinned": m.pinned,
+        "poll": match &m.extra {
+            Some(mesh_dm::event::Extra::Poll { question, options, multi }) => {
+                json!({ "question": question, "options": options, "multi": multi })
+            }
+            None => Value::Null,
+        },
+        "votes": (m.votes.iter())
+            .map(|(who, choices)| json!({ "who": person_text(who), "choices": choices }))
+            .collect::<Vec<Value>>(),
         "time": m.time,
         "sent": sent,
     })
@@ -526,7 +571,7 @@ impl Helper {
     /// Stores one of our events and sends it to the chat's people and our
     /// own devices. For a group, we must be in the version we hold, and it
     /// goes to that version's members (D7).
-    fn dm_store_and_send(&mut self, at: &Where, body: Body) -> Result<(), Fail> {
+    fn dm_store_and_send(&mut self, at: &Where, body: Body) -> Result<EventId, Fail> {
         let me = self.unlocked()?.id().to_bytes();
         let history = self.dm.as_mut().ok_or_else(|| dm_fail("not open"))?;
         let creation = matches!(body, Body::Group(GroupChange { after: None, .. }));
@@ -536,8 +581,8 @@ impl Helper {
         {
             return Err(Fail("not-member", "you're not in this group".to_owned()));
         }
-        match history.send(at, body, unix_now() * 1000) {
-            Ok(_) => {}
+        let id = match history.send(at, body, unix_now() * 1000) {
+            Ok(event) => event.id,
             Err(mesh_dm::history::HistoryError::Event(e)) => {
                 let kind = match e {
                     mesh_dm::event::EventError::TooLong(_) => "too-long",
@@ -547,7 +592,7 @@ impl Helper {
                 return Err(Fail(kind, e.to_string()));
             }
             Err(e) => return Err(dm_fail(e)),
-        }
+        };
         for person in self.dm_recipients(at) {
             self.dm_deliver(&person);
             self.mail_out(&person);
@@ -556,7 +601,7 @@ impl Helper {
             self.dm_deliver(&me);
             self.mail_out(&me);
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Stores and sends one of our events, then answers with the chat's page.
@@ -683,6 +728,30 @@ impl Helper {
                 let body = Body::Pin {
                     target,
                     on: arg(1)? == "true",
+                };
+                self.dm_send_body(&at, body)
+            }
+            "dmPoll" => {
+                let at = self.dm_chat(arg(0)?)?;
+                let (text, extra) = poll(
+                    arg(1)?,
+                    arg(2)? == "true",
+                    args.get(3..).unwrap_or_default(),
+                )?;
+                self.dm_open = Some(at);
+                let body = Body::Text {
+                    text,
+                    reply_to: None,
+                    attachments: Vec::new(),
+                };
+                let target = self.dm_store_and_send(&at, body)?;
+                self.dm_send_body(&at, Body::Extra { target, extra })
+            }
+            "dmVote" => {
+                let (at, target) = self.dm_event(arg(0)?, false)?;
+                let body = Body::Vote {
+                    target,
+                    choices: choices(arg(1)?)?,
                 };
                 self.dm_send_body(&at, body)
             }
