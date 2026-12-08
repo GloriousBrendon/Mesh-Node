@@ -3,6 +3,7 @@
 //! one source to list and the portal asks which screen or window. Cameras are V4L2 devices.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -463,6 +464,223 @@ fn even(w: u32, h: u32, rgba: Vec<u8>) -> Frame {
         height: eh,
         rgba,
         at: Instant::now(),
+    }
+}
+
+// ---- a share's sound ----
+
+/// What PipeWire tells us about who's playing, and our links from them.
+#[derive(Default)]
+struct Graph {
+    exclude: u32,
+    /// Nodes playing sound (`Stream/Output/Audio`), other than `exclude`'s.
+    players: HashSet<u32>,
+    /// port -> (its node, output?, its channel)
+    ports: HashMap<u32, (u32, bool, String)>,
+    /// (player's port, our port) -> the link; dropping one unlinks it.
+    links: HashMap<(u32, u32), pw::link::Link>,
+    samples: Vec<i16>,
+    ended: Option<String>,
+}
+
+impl Graph {
+    /// Links every player's output to our input `me`, channel to channel (mono to both).
+    fn wire(&mut self, core: &pw::core::CoreRc, me: u32) {
+        let ours: Vec<(u32, String)> = self
+            .ports
+            .iter()
+            .filter(|(_, (n, out, _))| *n == me && !out)
+            .map(|(p, (_, _, c))| (*p, c.clone()))
+            .collect();
+        for (&port, (node, out, channel)) in &self.ports {
+            if !out || !self.players.contains(node) {
+                continue;
+            }
+            for (input, ch) in &ours {
+                if (channel != ch && channel != "MONO") || self.links.contains_key(&(port, *input))
+                {
+                    continue;
+                }
+                let props = pw::properties::properties! {
+                    "link.output.node" => node.to_string(),
+                    "link.output.port" => port.to_string(),
+                    "link.input.node" => me.to_string(),
+                    "link.input.port" => input.to_string(),
+                };
+                match core.create_object::<pw::link::Link>("link-factory", &props) {
+                    Ok(link) => drop(self.links.insert((port, *input), link)),
+                    Err(e) => log::debug!("share sound: couldn't link {port}: {e}"),
+                }
+            }
+        }
+    }
+}
+
+struct Loopback {
+    // Field order is drop order: listeners and stream before the core and loop.
+    _registry_listener: pw::registry::Listener,
+    _stream_listener: pw::stream::StreamListener<Rc<RefCell<Graph>>>,
+    stream: pw::stream::StreamRc,
+    _registry: pw::registry::RegistryRc,
+    core: pw::core::CoreRc,
+    _context: pw::context::ContextRc,
+    mainloop: pw::main_loop::MainLoopRc,
+    graph: Rc<RefCell<Graph>>,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.graph.borrow_mut().links.clear();
+        let _ = self.stream.disconnect();
+    }
+}
+
+/// Everything playing except process `exclude` (Linux can't tell which app the desktop's
+/// picker shared, so `_source` doesn't narrow it): a capture stream we link to each app
+/// that plays, as they come and go, rather than the speakers' monitor, which has the call.
+pub fn open_share_audio(_source: &str, exclude: u32) -> Result<Box<dyn crate::Listen>> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None).context("no PipeWire")?;
+    let registry = core.get_registry_rc()?;
+    let graph = Rc::new(RefCell::new(Graph {
+        exclude,
+        ..Graph::default()
+    }));
+
+    let (added, removed) = (graph.clone(), graph.clone());
+    let registry_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            let Some(props) = global.props else { return };
+            let mut g = added.borrow_mut();
+            match global.type_ {
+                pw::types::ObjectType::Node => {
+                    let pid = props
+                        .get("application.process.id")
+                        .and_then(|p| p.parse::<u32>().ok());
+                    if props.get("media.class") == Some("Stream/Output/Audio")
+                        && pid != Some(g.exclude)
+                    {
+                        g.players.insert(global.id);
+                    }
+                }
+                pw::types::ObjectType::Port => {
+                    let Some(node) = props.get("node.id").and_then(|n| n.parse().ok()) else {
+                        return;
+                    };
+                    let out = props.get("port.direction") == Some("out");
+                    let channel = props.get("audio.channel").unwrap_or_default().to_owned();
+                    g.ports.insert(global.id, (node, out, channel));
+                }
+                _ => {}
+            }
+        })
+        .global_remove(move |id| {
+            let mut g = removed.borrow_mut();
+            g.players.remove(&id);
+            g.ports.remove(&id);
+            g.links.retain(|(from, to), _| *from != id && *to != id);
+        })
+        .register();
+
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
+        "mesh-media share sound",
+        pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Screen",
+        },
+    )?;
+    let stream_listener = stream
+        .add_local_listener_with_user_data(graph.clone())
+        .state_changed(|_, g, _, state| match state {
+            pw::stream::StreamState::Error(e) => g.borrow_mut().ended = Some(e),
+            pw::stream::StreamState::Unconnected => {
+                g.borrow_mut().ended = Some("PipeWire closed it".into())
+            }
+            _ => {}
+        })
+        .process(|stream, g| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let (offset, len) = (data.chunk().offset() as usize, data.chunk().size() as usize);
+            let Some(bytes) = data.data().and_then(|d| d.get(offset..offset + len)) else {
+                return;
+            };
+            g.borrow_mut().samples.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b)),
+            );
+        })
+        .register()?;
+
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    info.set_format(spa::param::audio::AudioFormat::S16LE);
+    info.set_rate(crate::SHARE_RATE);
+    info.set_channels(2);
+    let mut position = [0; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
+    position[..2].copy_from_slice(&[
+        spa::sys::SPA_AUDIO_CHANNEL_FL,
+        spa::sys::SPA_AUDIO_CHANNEL_FR,
+    ]);
+    info.set_position(position);
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    };
+    let (cursor, _) = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(object),
+    )
+    .map_err(|e| anyhow!("format pod: {e:?}"))?;
+    let format = cursor.into_inner();
+    let mut params = [spa::pod::Pod::from_bytes(&format).context("bad format pod")?];
+    // No AUTOCONNECT: the session manager would link the default microphone.
+    stream.connect(
+        spa::utils::Direction::Input,
+        None,
+        pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
+
+    Ok(Box::new(Loopback {
+        _registry_listener: registry_listener,
+        _stream_listener: stream_listener,
+        stream,
+        _registry: registry,
+        core,
+        _context: context,
+        mainloop,
+        graph,
+    }))
+}
+
+impl crate::Listen for Loopback {
+    fn listen(&mut self, into: &mut Vec<i16>) -> Result<()> {
+        let lp = self.mainloop.loop_();
+        lp.iterate(pw::loop_::Timeout::Finite(Duration::from_millis(100)));
+        while lp.iterate(pw::loop_::Timeout::None) > 0 {}
+        let me = self.stream.node_id();
+        let mut g = self.graph.borrow_mut();
+        if let Some(why) = g.ended.take() {
+            bail!("{why}");
+        }
+        if me != spa::sys::SPA_ID_INVALID {
+            g.wire(&self.core, me);
+        }
+        into.append(&mut g.samples);
+        Ok(())
     }
 }
 

@@ -676,6 +676,170 @@ fn devices() -> Result<Vec<IMFActivate>> {
     }
 }
 
+// ---------- a share's sound ----------
+
+use windows::Win32::Media::Audio as wa;
+
+/// Signals an event when Windows has activated the process-loopback client.
+#[windows::core::implement(wa::IActivateAudioInterfaceCompletionHandler)]
+struct Activated(windows::Win32::Foundation::HANDLE);
+
+impl wa::IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(
+        &self,
+        _: windows::core::Ref<wa::IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        unsafe { windows::Win32::System::Threading::SetEvent(self.0) }
+    }
+}
+
+/// Process loopback (Windows 10 2004 on): what a process tree plays, or what everything but
+/// one process tree plays, as a capture client.
+struct Loopback {
+    client: wa::IAudioClient,
+    capture: wa::IAudioCaptureClient,
+    ready: windows::Win32::Foundation::HANDLE,
+    _com: Com,
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            let _ = windows::Win32::Foundation::CloseHandle(self.ready);
+        }
+    }
+}
+
+/// A window (`window:<hwnd>`): its own app's sound. Anything else (a screen): everything
+/// playing but `exclude`'s.
+pub fn open_share_audio(source: &str, exclude: u32) -> Result<Box<dyn crate::Listen>> {
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let com = Com::start();
+    let window = source
+        .strip_prefix("window:")
+        .and_then(|h| h.parse::<usize>().ok());
+    let (pid, mode) = match window {
+        Some(hwnd) => {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut pid)) };
+            if pid == 0 || pid == exclude {
+                bail!("that window's app can't be heard apart");
+            }
+            (pid, wa::PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+        }
+        None => (
+            exclude,
+            wa::PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        ),
+    };
+    let mut params = wa::AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: wa::AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: wa::AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: wa::AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: mode,
+            },
+        },
+    };
+    // The parameters go as a blob in a PROPVARIANT; it only borrows `params`.
+    let prop = PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: windows::Win32::System::Variant::VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: windows::Win32::System::Com::BLOB {
+                        cbSize: std::mem::size_of::<wa::AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: &mut params as *mut _ as *mut u8,
+                    },
+                },
+            }),
+        },
+    };
+    unsafe {
+        let done = CreateEventW(None, false, false, None)?;
+        let handler: wa::IActivateAudioInterfaceCompletionHandler = Activated(done).into();
+        let op = wa::ActivateAudioInterfaceAsync(
+            wa::VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &wa::IAudioClient::IID,
+            Some(&prop),
+            &handler,
+        );
+        let op = match op {
+            Ok(op) => op,
+            Err(e) => {
+                let _ = windows::Win32::Foundation::CloseHandle(done);
+                return Err(e).context("process loopback (Windows 10 2004 or later)");
+            }
+        };
+        WaitForSingleObject(done, INFINITE);
+        let _ = windows::Win32::Foundation::CloseHandle(done);
+        let (mut hr, mut unknown) = (windows::core::HRESULT(0), None);
+        op.GetActivateResult(&mut hr, &mut unknown)?;
+        hr.ok().context("process loopback")?;
+        let client: wa::IAudioClient = unknown.context("process loopback: no client")?.cast()?;
+        // What we ask for; Windows converts whatever plays to it.
+        let format = wa::WAVEFORMATEX {
+            wFormatTag: wa::WAVE_FORMAT_PCM as u16,
+            nChannels: 2,
+            nSamplesPerSec: crate::SHARE_RATE,
+            nAvgBytesPerSec: crate::SHARE_RATE * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        client.Initialize(
+            wa::AUDCLNT_SHAREMODE_SHARED,
+            wa::AUDCLNT_STREAMFLAGS_LOOPBACK
+                | wa::AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | wa::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            200_000, // 20 ms, in 100 ns
+            0,
+            &format,
+            None,
+        )?;
+        let ready = CreateEventW(None, false, false, None)?;
+        client.SetEventHandle(ready)?;
+        let capture: wa::IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        Ok(Box::new(Loopback {
+            client,
+            capture,
+            ready,
+            _com: com,
+        }))
+    }
+}
+
+impl crate::Listen for Loopback {
+    fn listen(&mut self, into: &mut Vec<i16>) -> Result<()> {
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe {
+            // Windows sends nothing while nothing plays: the wait just times out.
+            WaitForSingleObject(self.ready, 100);
+            while self.capture.GetNextPacketSize()? > 0 {
+                let (mut data, mut frames, mut flags) = (null_mut(), 0u32, 0u32);
+                self.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let samples = frames as usize * 2;
+                if data.is_null() || flags & wa::AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                    into.resize(into.len() + samples, 0);
+                } else {
+                    into.extend_from_slice(std::slice::from_raw_parts(data as *const i16, samples));
+                }
+                self.capture.ReleaseBuffer(frames)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn text(device: &IMFActivate, key: &GUID) -> String {
     unsafe {
         let (mut s, mut n) = (PWSTR::null(), 0u32);

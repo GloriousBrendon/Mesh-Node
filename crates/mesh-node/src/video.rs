@@ -251,9 +251,10 @@ impl Video {
     }
 
     /// Starts sending `track` from what `open` captures (opened on the
-    /// track's own thread: Linux's picker waits on the person); `None`
-    /// stops it.
-    pub fn share(&mut self, track: u8, open: Option<(Open, Quality)>) {
+    /// track's own thread: Linux's picker waits on the person), and with
+    /// `sound`, the sound playing with that screen or window; `None` stops
+    /// it.
+    pub fn share(&mut self, track: u8, open: Option<(Open, Quality)>, sound: Option<String>) {
         let t = usize::from(track & 1);
         self.sending[t] = None;
         lock(&self.shared.watchers)[t].clear();
@@ -274,6 +275,18 @@ impl Video {
                 s.store(true, Ordering::Relaxed);
                 (shared.show)(label("me", track), true, Vec::new());
             });
+        if let Some(source) = sound {
+            let (shared, s) = (self.shared.clone(), stop.clone());
+            let runtime = tokio::runtime::Handle::current();
+            let _ = std::thread::Builder::new()
+                .name("mesh-node share sound".into())
+                .spawn(move || {
+                    let _guard = runtime.enter();
+                    if let Err(e) = send_sound(&shared, &source, &s) {
+                        eprintln!("mesh-node: couldn't share the sound: {e}");
+                    }
+                });
+        }
         self.sending[t] = Some(Sending { stop });
     }
 
@@ -389,6 +402,51 @@ fn send(shared: &Shared, track: u8, capture: Capture, quality: Quality, stop: &A
             }
         }
     }
+}
+
+/// A share's sound, Opus at this rate (stereo, music).
+const SOUND_BITS: i32 = 96_000;
+
+/// The sound with our screen share, to its watchers, until stopped: as
+/// voice is sent, but stereo, and kind 3 (PLAN-video Task 6). Leaves out
+/// this engine (which plays the call), so no one hears themselves back.
+fn send_sound(shared: &Shared, source: &str, stop: &AtomicBool) -> Result<(), String> {
+    use opus::{Application, Bitrate, Channels, Encoder};
+    let audio =
+        mesh_media::ShareAudio::start(source, std::process::id()).map_err(|e| e.to_string())?;
+    let mut encoder = Encoder::new(mesh_media::SHARE_RATE, Channels::Stereo, Application::Audio)
+        .map_err(|e| e.to_string())?;
+    encoder
+        .set_bitrate(Bitrate::Bits(SOUND_BITS))
+        .map_err(|e| e.to_string())?;
+    let mut out = vec![0u8; 4000];
+    let mut seq: u32 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let block = match audio.recv_timeout(Duration::from_millis(250)) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        seq = seq.wrapping_add(1);
+        let watchers = lock(&shared.watchers)[usize::from(SCREEN)].clone();
+        if watchers.is_empty() {
+            continue;
+        }
+        let Ok(len) = encoder.encode(&block, &mut out) else {
+            continue;
+        };
+        let mut datagram = Vec::with_capacity(13 + len);
+        datagram.push(crate::media::SHARE_SOUND);
+        datagram.extend_from_slice(&shared.call);
+        datagram.extend_from_slice(&seq.to_be_bytes());
+        datagram.extend_from_slice(&out[..len]);
+        for device in &watchers {
+            if let Some(addr) = mesh_transport::MeshAddr::from_device(device) {
+                shared.nodes.send_datagram(&addr.device, datagram.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One track we watch.

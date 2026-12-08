@@ -1478,7 +1478,7 @@ impl Helper {
         ))
     }
 
-    /// `callCamera [on|off, camera]`, `callScreen [source|"", fps]`,
+    /// `callCamera [on|off, camera]`, `callScreen [source|"", fps, sound]`,
     /// `callWatch [id, camera|screen, on|off]` and `videoSources`.
     #[cfg(feature = "video")]
     fn video_command(&mut self, func: &str, args: &[String]) -> Result<(), Fail> {
@@ -1517,6 +1517,8 @@ impl Helper {
                     let q = Quality::screen(arg(1).parse().unwrap_or(15));
                     (SCREEN, arg(0), q, !arg(0).is_empty())
                 };
+                // `callScreen [source, fps, "sound"]`: with the share's sound.
+                let sound = (track == SCREEN && on && arg(2) == "sound").then(|| id.to_owned());
                 let id = id.to_owned();
                 let open: crate::video::Open = Box::new(move || {
                     let opts = mesh_media::Opts {
@@ -1532,7 +1534,7 @@ impl Helper {
                 });
                 let engine = (self.calls.current.as_mut()).and_then(|c| c.vid.engine.as_mut());
                 if let Some(engine) = engine {
-                    engine.share(track, on.then_some((open, q)));
+                    engine.share(track, on.then_some((open, q)), sound);
                 }
             }
             _ => {
