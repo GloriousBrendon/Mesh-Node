@@ -96,6 +96,37 @@ pub(super) fn found(all: &[mesh_dm::history::Shown], query: &str) -> (usize, Vec
     (hits.len(), events)
 }
 
+/// A link preview from the app's JSON (`url`, `title`, `description`,
+/// `site`, `image` as hex), checked (LP6).
+pub(super) fn embed(json: &str) -> Result<mesh_dm::event::Extra, Fail> {
+    let bad = |why: String| Fail("bad-args", why);
+    let v: Value = serde_json::from_str(json).map_err(|e| bad(e.to_string()))?;
+    let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+    let image = match v["image"].as_str().filter(|h| !h.is_empty()) {
+        Some(hex) => Some(unhex(hex).ok_or_else(|| bad("a preview's picture is hex".to_owned()))?),
+        None => None,
+    };
+    let extra = mesh_dm::event::Extra::Embed {
+        url: text("url"),
+        title: text("title"),
+        description: text("description"),
+        site: text("site"),
+        image,
+    };
+    mesh_dm::event::check_extra(&extra).map_err(|e| bad(e.to_string()))?;
+    Ok(extra)
+}
+
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
 /// A vote's choices from `0,2` (empty takes it back).
 pub(super) fn choices(list: &str) -> Result<Vec<u8>, Fail> {
     let bad = || {
@@ -150,7 +181,17 @@ pub(super) fn shown_json(m: &mesh_dm::history::Shown, sent: bool) -> Value {
             Some(mesh_dm::event::Extra::Poll { question, options, multi }) => {
                 json!({ "question": question, "options": options, "multi": multi })
             }
-            None => Value::Null,
+            _ => Value::Null,
+        },
+        "embed": match &m.extra {
+            Some(mesh_dm::event::Extra::Embed { url, title, description, site, image }) => json!({
+                "url": url,
+                "title": title,
+                "description": description,
+                "site": site,
+                "image": image.as_ref().map(|i| e2ee::hex(i)),
+            }),
+            _ => Value::Null,
         },
         "votes": (m.votes.iter())
             .map(|(who, choices)| json!({ "who": person_text(who), "choices": choices }))
@@ -696,8 +737,13 @@ impl Helper {
                 self.dm_open = Some(at);
                 self.emit_page(&at, optional_id(1)?)
             }
-            "dmSend" => {
+            "dmSend" | "dmSendEmbed" => {
                 let at = self.dm_chat(arg(0)?)?;
+                // A link's preview, the sender's (SPEC-link-previews LP4).
+                let embed = match func {
+                    "dmSendEmbed" => Some(embed(arg(3)?)?),
+                    _ => None,
+                };
                 // Sending in a chat means it's open on screen.
                 self.dm_open = Some(at);
                 let body = Body::Text {
@@ -705,7 +751,13 @@ impl Helper {
                     reply_to: optional_id(2)?,
                     attachments: Vec::new(),
                 };
-                self.dm_send_body(&at, body)
+                match embed {
+                    Some(extra) => {
+                        let target = self.dm_store_and_send(&at, body)?;
+                        self.dm_send_body(&at, Body::Extra { target, extra })
+                    }
+                    None => self.dm_send_body(&at, body),
+                }
             }
             "dmEdit" => {
                 let (at, target) = self.dm_event(arg(0)?, true)?;
@@ -998,6 +1050,22 @@ impl Helper {
 mod tests {
     use super::*;
     use mesh_dm::event::{Body, VERSION};
+
+    /// SPEC-link-previews LP6: an embed from the app's JSON, checked.
+    #[test]
+    fn embeds_parse_and_are_checked() {
+        let ok = embed(r#"{"url":"https://a.example","title":"A","site":"a","image":"ff00"}"#);
+        let Ok(mesh_dm::event::Extra::Embed { image, title, .. }) = ok else {
+            panic!("not an embed")
+        };
+        assert_eq!((image, title.as_str()), (Some(vec![0xff, 0]), "A"));
+        let long = format!(
+            r#"{{"url":"https://a.example","title":"{}"}}"#,
+            "x".repeat(301)
+        );
+        assert!(embed(&long).is_err());
+        assert!(embed(r#"{"url":"https://a.example","image":"f"}"#).is_err());
+    }
 
     /// SPEC-search SR3: text or a file's name, any case; newest first.
     #[test]
