@@ -271,6 +271,7 @@ impl Helper {
                 self.call_start(with)?;
             }
             "callAnswer" => self.call_answer()?,
+            "callSound" => self.call_sound(arg(0)?, args.get(1).and_then(|v| v.parse().ok()))?,
             "callCamera" | "callScreen" | "callWatch" | "videoSources" => {
                 self.video_command(func, args)?;
             }
@@ -1311,6 +1312,62 @@ fn emit_level(level: f32, open: bool) {
 #[cfg(feature = "audio")]
 fn emit_fx(state: serde_json::Value) {
     emit("meshFx", state);
+}
+
+/// The soundboard (PLAN-video Task 7).
+impl Helper {
+    /// `callSound [path, volume]`: plays a clip of ours (Ogg, MP3 or FLAC,
+    /// 10 s at most) into the call, at `volume` percent (100 by default).
+    fn call_sound(&mut self, path: &str, volume: Option<u32>) -> Result<(), Fail> {
+        #[cfg(all(feature = "audio", feature = "profile-media"))]
+        {
+            use crate::media::{CLIP_BYTES, CLIP_SECONDS, clip_samples};
+            let media = (self.calls.current.as_ref())
+                .and_then(|c| c.media.as_ref())
+                .ok_or_else(|| Fail("unavailable", "you're not in a call".into()))?;
+            let path = std::path::Path::new(path);
+            let mime = match (path.extension().and_then(|e| e.to_str()))
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("ogg" | "opus" | "oga") => "audio/ogg",
+                Some("mp3") => "audio/mpeg",
+                Some("flac") => "audio/flac",
+                _ => {
+                    return Err(Fail(
+                        "bad-args",
+                        "a sound is an Ogg, MP3 or FLAC file".into(),
+                    ));
+                }
+            };
+            let size = std::fs::metadata(path).map_err(|e| Fail("not-found", e.to_string()))?;
+            if size.len() > CLIP_BYTES {
+                return Err(Fail("too-big", "a sound file is 4 MB at most".into()));
+            }
+            let bytes = std::fs::read(path).map_err(|e| Fail("not-found", e.to_string()))?;
+            let song =
+                crate::decode::song(&bytes, mime).map_err(|e| Fail("bad-file", e.to_string()))?;
+            if song.seconds() > CLIP_SECONDS {
+                return Err(Fail("too-long", "a sound is 10 seconds at most".into()));
+            }
+            let samples = clip_samples(
+                &song.samples,
+                song.channels,
+                song.rate,
+                volume.unwrap_or(100),
+            );
+            media.play_clip(samples);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "audio", feature = "profile-media")))]
+        {
+            let _ = (path, volume);
+            Err(Fail(
+                "unavailable",
+                "this Mesh was built without calls".into(),
+            ))
+        }
+    }
 }
 
 /// A call's video (SPEC-video).

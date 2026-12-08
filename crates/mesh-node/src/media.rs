@@ -98,6 +98,34 @@ fn requality(encoder: &mut Encoder, from: Quality, to: Quality) {
         eprintln!("mesh-node: voice quality: {e}");
     }
 }
+/// A soundboard clip at most (PLAN-video Task 7), and its file.
+pub const CLIP_SECONDS: f64 = 10.5;
+pub const CLIP_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A clip as 48 kHz mono at `volume` percent: channels averaged, the rate
+/// changed by straight lines between samples.
+pub fn clip_samples(samples: &[i16], channels: u16, rate: u32, volume: u32) -> Vec<i16> {
+    let channels = usize::from(channels.max(1));
+    let mono: Vec<f32> = (samples.chunks(channels))
+        .map(|c| c.iter().map(|s| f32::from(*s)).sum::<f32>() / c.len() as f32)
+        .collect();
+    if mono.is_empty() || rate == 0 {
+        return Vec::new();
+    }
+    let step = f64::from(rate) / f64::from(SAMPLE_RATE);
+    let len = (mono.len() as f64 / step) as usize;
+    let gain = volume.min(200) as f32 / 100.0;
+    (0..len)
+        .map(|i| {
+            let at = i as f64 * step;
+            let (j, f) = (at as usize, (at.fract()) as f32);
+            let a = mono[j.min(mono.len() - 1)];
+            let b = mono[(j + 1).min(mono.len() - 1)];
+            ((a + (b - a) * f) * gain).clamp(-32768.0, 32767.0) as i16
+        })
+        .collect()
+}
+
 /// Frames a buffer holds before it starts playing (60 ms, C5).
 const JITTER_START: usize = 3;
 /// Frames it may grow to on a late path (200 ms).
@@ -171,6 +199,10 @@ struct Shared {
     /// never counted as speaking.
     #[cfg(feature = "video")]
     shares: Mutex<HashMap<[u8; 32], Jitter>>,
+    /// The soundboard (PLAN-video Task 7): a clip's samples still to send,
+    /// and the frames sent, for us to hear them too.
+    clip: Mutex<std::collections::VecDeque<i16>>,
+    clip_heard: Mutex<std::collections::VecDeque<Vec<i16>>>,
 }
 
 impl Shared {
@@ -202,6 +234,8 @@ impl Shared {
             video: Mutex::new(None),
             #[cfg(feature = "video")]
             shares: Mutex::new(HashMap::new()),
+            clip: Mutex::default(),
+            clip_heard: Mutex::default(),
         })
     }
 }
@@ -410,6 +444,13 @@ impl Media {
     #[cfg(feature = "video")]
     pub fn set_video(&self, to: Option<VideoInbox>) {
         *lock(&self.shared.video) = to;
+    }
+
+    /// Plays a soundboard clip into the call (48 kHz mono), after the
+    /// mic's processing: it goes out as our voice does, and we hear it.
+    /// A clip still playing is cut short.
+    pub fn play_clip(&self, samples: Vec<i16>) {
+        *lock(&self.shared.clip) = samples.into();
     }
 
     /// Input volume, 0 to 200 percent.
@@ -704,7 +745,26 @@ async fn send(
         }
         let now = Instant::now();
         let open = chain.step(&mut frame, &shared, now);
-        if shared.muted.load(Ordering::Relaxed) || !open {
+        let voice = open && !shared.muted.load(Ordering::Relaxed);
+        // The soundboard goes out over our voice, or alone (muted, or the
+        // gate shut): it's what we chose to play.
+        let clip: Vec<i16> = {
+            let mut clip = lock(&shared.clip);
+            let n = clip.len().min(FRAME_SAMPLES);
+            clip.drain(..n).collect()
+        };
+        if !clip.is_empty() {
+            let mut sound = vec![0i16; FRAME_SAMPLES];
+            sound[..clip.len()].copy_from_slice(&clip);
+            if voice {
+                for (s, c) in frame.iter_mut().zip(&sound) {
+                    *s = s.saturating_add(*c);
+                }
+            } else {
+                frame.clone_from(&sound);
+            }
+            lock(&shared.clip_heard).push_back(sound);
+        } else if !voice {
             continue;
         }
         lock(&us).last_loud.insert(me, now);
@@ -882,6 +942,10 @@ async fn mix(
         }
         #[cfg(feature = "video")]
         frames.extend(pop(&mut lock(&shared.shares)));
+        // Our own soundboard clip, so we hear what we play.
+        if let Some(clip) = lock(&shared.clip_heard).pop_front() {
+            frames.push((me, clip));
+        }
         if frames.is_empty() || shared.deafened.load(Ordering::Relaxed) {
             continue;
         }
@@ -1140,6 +1204,17 @@ mod tests {
             .collect();
         let m = mixed([half.as_slice(), half.as_slice()].into_iter());
         assert_eq!((m[0], m[1]), (i16::MAX, 16_384), "the ratio holds");
+    }
+
+    /// A soundboard clip: to 48 kHz mono, at its volume.
+    #[test]
+    fn clips_become_48k_mono() {
+        // 24 kHz stereo, 0.1 s: twice as many samples, channels averaged.
+        let stereo: Vec<i16> = (0..2400).flat_map(|_| [1000, 3000]).collect();
+        let out = clip_samples(&stereo, 2, 24_000, 50);
+        assert_eq!(out.len(), 4800);
+        assert!(out.iter().all(|s| *s == 1000));
+        assert!(clip_samples(&[], 1, 48_000, 100).is_empty());
     }
 
     /// A datagram's layout (C2).
