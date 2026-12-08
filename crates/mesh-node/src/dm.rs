@@ -79,6 +79,23 @@ pub(super) fn poll(
     Ok((text, extra))
 }
 
+/// The lines matching `query` (SPEC-search SR3): their current text or a
+/// file's name, ignoring case. How many in all, and the newest 50 first.
+pub(super) fn found(all: &[mesh_dm::history::Shown], query: &str) -> (usize, Vec<Value>) {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (0, Vec::new());
+    }
+    let hits: Vec<&mesh_dm::history::Shown> = (all.iter().rev())
+        .filter(|m| {
+            m.text.to_lowercase().contains(&query)
+                || (m.attachments.iter()).any(|a| a.name.to_lowercase().contains(&query))
+        })
+        .collect();
+    let events = hits.iter().take(50).map(|m| shown_json(m, false)).collect();
+    (hits.len(), events)
+}
+
 /// A vote's choices from `0,2` (empty takes it back).
 pub(super) fn choices(list: &str) -> Result<Vec<u8>, Fail> {
     let bad = || {
@@ -755,6 +772,19 @@ impl Helper {
                 };
                 self.dm_send_body(&at, body)
             }
+            "dmSearch" => {
+                let at = self.dm_chat(arg(0)?)?;
+                let query = arg(1)?;
+                let history = self.dm.as_mut().ok_or_else(|| dm_fail("not open"))?;
+                let (all, _) =
+                    (history.page(&at, None, usize::MAX, unix_now() * 1000)).map_err(dm_fail)?;
+                let (total, events) = found(&all, query);
+                emit(
+                    "meshFound",
+                    json!({ "id": chat_text(&at), "query": query, "total": total, "events": events }),
+                );
+                Ok(())
+            }
             "dmPins" => {
                 let at = self.dm_chat(arg(0)?)?;
                 self.emit_pins(&at)
@@ -968,6 +998,44 @@ impl Helper {
 mod tests {
     use super::*;
     use mesh_dm::event::{Body, VERSION};
+
+    /// SPEC-search SR3: text or a file's name, any case; newest first.
+    #[test]
+    fn search_matches_text_and_file_names() {
+        let line = |id: u8, text: &str, file: &str| mesh_dm::history::Shown {
+            id: [id; 16],
+            author: [1; 32],
+            text: text.into(),
+            edited: false,
+            reply_to: None,
+            attachments: (!file.is_empty())
+                .then(|| mesh_dm::event::Attachment {
+                    key: [0; 32],
+                    hash: [0; 32],
+                    size: 1,
+                    name: file.into(),
+                    mime: "text/plain".into(),
+                    preview: None,
+                })
+                .into_iter()
+                .collect(),
+            reactions: Vec::new(),
+            late: false,
+            pinned: false,
+            extra: None,
+            votes: Vec::new(),
+            time: u64::from(id),
+        };
+        let all = [
+            line(1, "Lunch at noon", ""),
+            line(2, "", "LUNCH.pdf"),
+            line(3, "dinner", ""),
+        ];
+        let (total, events) = found(&all, " lunch ");
+        assert_eq!(total, 2);
+        assert_eq!(events[0]["id"], e2ee::hex(&[2; 16]));
+        assert_eq!(found(&all, "  ").0, 0);
+    }
 
     /// The ack logic over a stream: answers line up with frames, a short or
     /// missing answer is no answer.

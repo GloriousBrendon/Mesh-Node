@@ -2272,6 +2272,19 @@ impl Helper {
                 };
                 self.space_send_line(&space, &channel, body)?;
             }
+            "spaceSearch" => {
+                let space = parse16(arg(0)?, "Space")?;
+                let channel = parse16(arg(1)?, "channel")?;
+                let query = arg(2)?;
+                let history = self.space_mut(&space)?;
+                let (all, _) =
+                    (history.page(&channel, None, usize::MAX, now_ms())).map_err(space_fail)?;
+                let (total, events) = dm::found(&all, query);
+                emit(
+                    "meshFound",
+                    json!({ "space": hex16(&space), "channel": hex16(&channel), "query": query, "total": total, "events": events }),
+                );
+            }
             "spacePins" => {
                 let space = parse16(arg(0)?, "Space")?;
                 let channel = parse16(arg(1)?, "channel")?;
