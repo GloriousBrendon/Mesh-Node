@@ -305,3 +305,53 @@ fn removing_the_identity_from_this_device() {
     assert_eq!(again.event().1["state"], "none");
     let _ = again.quit();
 }
+
+/// `idForget`: for someone locked out. Open, it's refused (that's
+/// `idRemove`, with the password); locked, it deletes this device's copy
+/// with no password, and the next helper finds no identity.
+#[test]
+fn forgetting_a_locked_identity() {
+    fn answer(h: &mut Node, func: &str, args: &[&str]) -> (String, Value) {
+        h.send(func, args);
+        loop {
+            let (binding, payload) = h.event();
+            if binding == "meshIdentity" || binding == "meshError" {
+                return (binding, payload);
+            }
+        }
+    }
+    let relay = Relay::start();
+    let dir = temp_dir("protocol-forget");
+    let mut a = Node::start(&dir, &relay);
+    assert_eq!(a.event().0, "meshIdentity");
+    assert_eq!(
+        answer(&mut a, "idCreate", &[USER, PASSWORD]).1["state"],
+        "unlocked"
+    );
+    std::fs::create_dir_all(dir.join("fx")).unwrap();
+
+    let (binding, open) = answer(&mut a, "idForget", &[]);
+    assert_eq!(
+        (binding.as_str(), open["kind"].as_str()),
+        ("meshError", Some("unlocked"))
+    );
+    assert!(dir.join("identity.mks").exists(), "kept while it's open");
+
+    assert_eq!(answer(&mut a, "idLock", &[]).1["state"], "locked");
+    assert_eq!(answer(&mut a, "idForget", &[]).1["state"], "none");
+    let _ = a.quit();
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["fx"]);
+
+    let mut again = Node::start(&dir, &relay);
+    assert_eq!(again.event().1["state"], "none");
+    let (binding, none) = answer(&mut again, "idForget", &[]);
+    assert_eq!(
+        (binding.as_str(), none["kind"].as_str()),
+        ("meshError", Some("not-found"))
+    );
+    let _ = again.quit();
+}
