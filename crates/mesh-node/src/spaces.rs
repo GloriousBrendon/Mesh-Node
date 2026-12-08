@@ -2338,7 +2338,13 @@ impl Helper {
                 };
                 self.space_command_change(&space, change)?;
             }
-            "spaceSend" => {
+            "spaceSend" | "spaceSendEmbed" => {
+                // A link's preview, the sender's (SPEC-link-previews LP4),
+                // before the mentions.
+                let embed = match func {
+                    "spaceSendEmbed" => Some(dm::embed(arg(4)?)?),
+                    _ => None,
+                };
                 let space = parse16(arg(0)?, "Space")?;
                 let channel = parse16(arg(1)?, "channel")?;
                 let me = self.me_sender()?.person;
@@ -2353,7 +2359,7 @@ impl Helper {
                 };
                 let mut mentions = Vec::new();
                 let mut everyone = false;
-                for named in args.iter().skip(4) {
+                for named in args.iter().skip(if embed.is_some() { 5 } else { 4 }) {
                     if named == "@everyone" {
                         everyone = true;
                         continue;
@@ -2379,9 +2385,16 @@ impl Helper {
                     everyone,
                 };
                 let now = now_ms();
-                self.space_mut(&space)?
-                    .send(body, &key, &cert, now)
-                    .map_err(space_fail)?;
+                let sent =
+                    (self.space_mut(&space)?.send(body, &key, &cert, now)).map_err(space_fail)?;
+                if let Some(extra) = embed {
+                    let body = SpaceBody::Extra {
+                        channel,
+                        target: sent.id,
+                        extra,
+                    };
+                    (self.space_mut(&space)?.send(body, &key, &cert, now)).map_err(space_fail)?;
+                }
                 self.emit_channel(&space, &channel)?;
                 self.space_send_all(&space);
             }

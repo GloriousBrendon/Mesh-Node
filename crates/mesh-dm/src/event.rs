@@ -94,12 +94,28 @@ pub enum Extra {
         options: Vec<String>,
         multi: bool,
     },
+    /// A link's preview, fetched by the sender (SPEC-link-previews LP4):
+    /// readers never contact the site. Last, so `Poll` keeps its encoding.
+    Embed {
+        url: String,
+        title: String,
+        description: String,
+        site: String,
+        /// A small picture (`MAX_PREVIEW` at most), never a URL to load.
+        image: Option<Vec<u8>>,
+    },
 }
 
 /// A poll's limits (SPEC-polls PL6).
 pub const MAX_POLL_OPTIONS: usize = 10;
 pub const MAX_QUESTION_CHARS: usize = 300;
 pub const MAX_OPTION_CHARS: usize = 100;
+
+/// A link preview's limits (LP6).
+pub const MAX_URL: usize = 2048;
+pub const MAX_TITLE_CHARS: usize = 300;
+pub const MAX_DESCRIPTION_CHARS: usize = 1000;
+pub const MAX_SITE_CHARS: usize = 100;
 
 /// An extra against its limits.
 pub fn check_extra(extra: &Extra) -> Result<(), EventError> {
@@ -118,6 +134,30 @@ pub fn check_extra(extra: &Extra) -> Result<(), EventError> {
             }
             if options.iter().any(|o| o.chars().count() > MAX_OPTION_CHARS) {
                 return Err(EventError::TooLong("option"));
+            }
+        }
+        Extra::Embed {
+            url,
+            title,
+            description,
+            site,
+            image,
+        } => {
+            let chars = |s: &str, max: usize, what: &'static str| {
+                if s.chars().count() > max {
+                    Err(EventError::TooLong(what))
+                } else {
+                    Ok(())
+                }
+            };
+            if url.len() > MAX_URL {
+                return Err(EventError::TooLong("link"));
+            }
+            chars(title, MAX_TITLE_CHARS, "title")?;
+            chars(description, MAX_DESCRIPTION_CHARS, "description")?;
+            chars(site, MAX_SITE_CHARS, "site")?;
+            if image.as_ref().is_some_and(|i| i.len() > MAX_PREVIEW) {
+                return Err(EventError::TooLong("preview"));
             }
         }
     }
