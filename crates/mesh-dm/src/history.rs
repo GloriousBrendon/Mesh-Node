@@ -142,6 +142,8 @@ pub struct Shown {
     pub reactions: Vec<(String, Vec<Person>)>,
     /// Arrived at or below the read marker: unread (D2).
     pub late: bool,
+    /// Pinned (SPEC-pins).
+    pub pinned: bool,
     /// The time to show, in milliseconds (D2's clamp).
     pub time: u64,
 }
@@ -958,6 +960,7 @@ impl History {
                             .map(|(e, who)| (e.to_string(), who.clone()))
                             .collect(),
                         late: m.late,
+                        pinned: m.pinned,
                         time: open.chat.display_time(&m.id).unwrap_or(0),
                     })
                     .collect();
@@ -1018,9 +1021,10 @@ fn private(body: &Body) -> bool {
 /// What an edit, delete or reaction points at.
 fn target(body: &Body) -> Option<EventId> {
     match body {
-        Body::Edit { target, .. } | Body::Delete { target, .. } | Body::React { target, .. } => {
-            Some(*target)
-        }
+        Body::Edit { target, .. }
+        | Body::Delete { target, .. }
+        | Body::React { target, .. }
+        | Body::Pin { target, .. } => Some(*target),
         _ => None,
     }
 }

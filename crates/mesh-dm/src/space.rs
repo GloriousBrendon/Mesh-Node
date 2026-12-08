@@ -122,6 +122,13 @@ pub enum SpaceBody {
         up_to: EventId,
     },
     Change(SpaceChange),
+    /// Pins or unpins a line, an owner's or admin's only (SPEC-pins PN3).
+    /// Last, as `Body::Pin`.
+    Pin {
+        channel: ChannelId,
+        target: EventId,
+        on: bool,
+    },
 }
 
 /// A change to a Space, naming the change it follows (S7).
@@ -401,7 +408,7 @@ impl SpaceEvent {
                 }
                 _ => {}
             },
-            SpaceBody::Delete { .. } | SpaceBody::Read { .. } => {}
+            SpaceBody::Delete { .. } | SpaceBody::Read { .. } | SpaceBody::Pin { .. } => {}
         }
         Ok(())
     }

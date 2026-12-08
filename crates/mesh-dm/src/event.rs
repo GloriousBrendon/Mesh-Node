@@ -66,6 +66,12 @@ pub enum Body {
         up_to: EventId,
     },
     Group(GroupChange),
+    /// Pins or unpins a message (SPEC-pins PN1). Last, so every earlier body
+    /// keeps its encoding; an older engine can't read it and drops it.
+    Pin {
+        target: EventId,
+        on: bool,
+    },
 }
 
 /// A file a message carries (D12).
@@ -254,7 +260,7 @@ impl Event {
                 Change::Rename(name) => long(name, MAX_GROUP_NAME, "group name")?,
                 Change::Add(_) | Change::Remove(_) | Change::Leave => {}
             },
-            Body::Delete { .. } | Body::Read { .. } => {}
+            Body::Delete { .. } | Body::Read { .. } | Body::Pin { .. } => {}
         }
         Ok(())
     }

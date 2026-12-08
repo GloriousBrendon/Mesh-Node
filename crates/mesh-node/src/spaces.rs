@@ -2210,6 +2210,39 @@ impl Helper {
                 };
                 self.space_send_line(&space, &channel, body)?;
             }
+            "spacePin" => {
+                let space = parse16(arg(0)?, "Space")?;
+                let channel = parse16(arg(1)?, "channel")?;
+                let target = parse16(arg(2)?, "message")?;
+                self.line_author(&space, &channel, &target)?;
+                // The owner's or an admin's (SPEC-pins PN3).
+                let me = self.me_sender()?.person;
+                let v = self.space_mut(&space)?.version().ok_or_else(not_found)?;
+                if !v.state.role(&me).is_some_and(|r| r >= Role::Admin) && !self.unchecked() {
+                    return Err(not_allowed());
+                }
+                let body = SpaceBody::Pin {
+                    channel,
+                    target,
+                    on: arg(3)? == "true",
+                };
+                self.space_send_line(&space, &channel, body)?;
+            }
+            "spacePins" => {
+                let space = parse16(arg(0)?, "Space")?;
+                let channel = parse16(arg(1)?, "channel")?;
+                let history = self.space_mut(&space)?;
+                let (all, _) =
+                    (history.page(&channel, None, usize::MAX, now_ms())).map_err(space_fail)?;
+                let events: Vec<Value> = (all.iter().rev())
+                    .filter(|m| m.pinned)
+                    .map(|m| dm::shown_json(m, false))
+                    .collect();
+                emit(
+                    "meshPins",
+                    json!({ "space": hex16(&space), "channel": hex16(&channel), "events": events }),
+                );
+            }
             "spaceDelete" => {
                 let space = parse16(arg(0)?, "Space")?;
                 let channel = parse16(arg(1)?, "channel")?;
