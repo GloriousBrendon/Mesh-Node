@@ -12,6 +12,7 @@
 //! drop(capture)                      // stops it
 //! Frame { width, height, rgba, at: Instant }   // even width/height, top-down RGBA
 //! frame.jpeg(max_width, quality) -> Result<Vec<u8>>, frame.rotated(quarter_turns) -> Frame
+//! frame.scaled(max_width) -> Frame
 //! H264Encoder::new(fps, bitrate_bps)?.encode(&frame, force_keyframe) -> Result<Vec<u8>>  // Annex B
 //! H264Decoder::new()?.decode(annex_b) -> Result<Option<Frame>>, .feed(annex_b) -> Result<()>
 //! ```
@@ -260,6 +261,26 @@ impl Frame {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
             .encode_image(&img.to_rgb8())?;
         Ok(out)
+    }
+
+    /// Scaled down to `max_width` if wider, keeping its shape; width and height stay even.
+    pub fn scaled(&self, max_width: u32) -> Frame {
+        if self.width <= max_width {
+            return self.clone();
+        }
+        let Some(img) = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
+        else {
+            return self.clone();
+        };
+        let (width, height) = fit(self.width, self.height, max_width);
+        let img =
+            image::imageops::resize(&img, width, height, image::imageops::FilterType::Triangle);
+        Frame {
+            width,
+            height,
+            rgba: img.into_raw(),
+            at: self.at,
+        }
     }
 
     /// Turned clockwise by `quarter_turns` (0–3; others wrap).

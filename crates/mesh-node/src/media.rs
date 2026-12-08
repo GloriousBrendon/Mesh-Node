@@ -23,6 +23,10 @@ use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 
 use crate::audio::{self, FRAME_SAMPLES, SAMPLE_RATE};
 
+/// Where a call's video datagrams go: the sending device and the datagram.
+#[cfg(feature = "video")]
+pub type VideoInbox = std::sync::mpsc::Sender<([u8; 32], Vec<u8>)>;
+
 /// A datagram's first byte: call media (C2).
 pub const MEDIA: u8 = 1;
 /// Voice quality (SPEC-voice-quality): Opus's bitrate, Standard (32 kb/s,
@@ -157,6 +161,9 @@ struct Shared {
     volumes: Mutex<HashMap<[u8; 32], u32>>,
     /// `--echo`: the level, and what was played, waiting its delay.
     echo: Option<(f32, Mutex<std::collections::VecDeque<i16>>)>,
+    /// Where video datagrams go (SPEC-video), while there's video.
+    #[cfg(feature = "video")]
+    video: Mutex<Option<VideoInbox>>,
 }
 
 impl Shared {
@@ -184,6 +191,8 @@ impl Shared {
             fx_report: Box::new(fx_report),
             fx_controls: Mutex::new(Vec::new()),
             volumes: Mutex::new(HashMap::new()),
+            #[cfg(feature = "video")]
+            video: Mutex::new(None),
         })
     }
 }
@@ -386,6 +395,12 @@ impl Media {
     /// A control command for the running plugins (Task 5).
     pub fn fx_control(&self, command: serde_json::Value) {
         lock(&self.shared.fx_controls).push(command);
+    }
+
+    /// Where the call's video datagrams go from now on.
+    #[cfg(feature = "video")]
+    pub fn set_video(&self, to: Option<VideoInbox>) {
+        *lock(&self.shared.video) = to;
     }
 
     /// Input volume, 0 to 200 percent.
@@ -743,6 +758,16 @@ async fn receive(
 ) {
     let mut n: u32 = 0;
     while let Some((peer, datagram)) = node.next_datagram().await {
+        #[cfg(feature = "video")]
+        if datagram.first() == Some(&crate::video::VIDEO) {
+            let device = *peer.device.as_bytes();
+            if lock(&shared.peers).contains(&device)
+                && let Some(to) = lock(&shared.video).as_ref()
+            {
+                let _ = to.send((device, datagram));
+            }
+            continue;
+        }
         let Some((call, seq, opus)) = parse(&datagram) else {
             continue;
         };

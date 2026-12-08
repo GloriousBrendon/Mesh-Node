@@ -67,6 +67,28 @@ pub enum CallMsg {
         joined: bool,
         people: Vec<[u8; 32]>,
     },
+    /// What a device offers to be watched (SPEC-video V4), again every 5 s.
+    Video {
+        call: [u8; 8],
+        camera: bool,
+        screen: bool,
+    },
+    /// Send us `track` (0 camera, 1 screen), or stop.
+    Watch {
+        call: [u8; 8],
+        track: u8,
+        on: bool,
+    },
+    /// We lost a frame of `track`: a keyframe, please (V7).
+    Keyframe {
+        call: [u8; 8],
+        track: u8,
+    },
+    /// `track` has all the watchers it takes (V5).
+    Full {
+        call: [u8; 8],
+        track: u8,
+    },
 }
 
 impl CallMsg {
@@ -76,7 +98,11 @@ impl CallMsg {
             | CallMsg::Answer { call }
             | CallMsg::Decline { call }
             | CallMsg::Hangup { call }
-            | CallMsg::Taken { call } => *call,
+            | CallMsg::Taken { call }
+            | CallMsg::Video { call, .. }
+            | CallMsg::Watch { call, .. }
+            | CallMsg::Keyframe { call, .. }
+            | CallMsg::Full { call, .. } => *call,
             CallMsg::Voice { channel, .. } => voice_call(channel),
         }
     }
@@ -122,6 +148,31 @@ pub struct Call {
     seen: HashMap<[u8; 32], Instant>,
     #[cfg(feature = "audio")]
     media: Option<crate::media::Media>,
+    vid: Vid,
+}
+
+/// A call's video (SPEC-video), beside its audio.
+#[derive(Default)]
+struct Vid {
+    /// What each device offers (camera, screen), and when it last said so.
+    offers: HashMap<[u8; 32], ([bool; 2], Instant)>,
+    /// What we watch, by (device, track); and what told us it was full.
+    watching: HashSet<([u8; 32], u8)>,
+    full: HashSet<([u8; 32], u8)>,
+    /// What we last offered, and when.
+    offered: ([bool; 2], Option<Instant>),
+    #[cfg(feature = "video")]
+    engine: Option<crate::video::Video>,
+}
+
+impl Vid {
+    fn sharing(&self) -> [bool; 2] {
+        #[cfg(feature = "video")]
+        if let Some(e) = &self.engine {
+            return [e.sharing(0), e.sharing(1)];
+        }
+        [false; 2]
+    }
 }
 
 /// Who's in a voice channel, by device: whose it is, and when last heard.
@@ -220,6 +271,9 @@ impl Helper {
                 self.call_start(with)?;
             }
             "callAnswer" => self.call_answer()?,
+            "callCamera" | "callScreen" | "callWatch" | "videoSources" => {
+                self.video_command(func, args)?;
+            }
             "voiceJoin" => {
                 let space = super::spaces::parse16(arg(0)?, "Space")?;
                 let channel = super::spaces::parse16(arg(1)?, "channel")?;
@@ -461,6 +515,7 @@ impl Helper {
             seen: HashMap::new(),
             #[cfg(feature = "audio")]
             media: None,
+            vid: Vid::default(),
         });
         self.emit_call(None);
         // Their connected devices ring; with none, one dial first.
@@ -654,6 +709,13 @@ impl Helper {
 
     /// A control message from another device.
     pub(super) fn call_heard(&mut self, id: MeshId, device: [u8; 32], msg: CallMsg) {
+        if let CallMsg::Video { .. }
+        | CallMsg::Watch { .. }
+        | CallMsg::Keyframe { .. }
+        | CallMsg::Full { .. } = msg
+        {
+            return self.video_heard(id, device, msg);
+        }
         if let CallMsg::Voice {
             space,
             channel,
@@ -684,6 +746,7 @@ impl Helper {
                     seen: HashMap::new(),
                     #[cfg(feature = "audio")]
                     media: None,
+                    vid: Vid::default(),
                 });
                 self.emit_call(None);
             }
@@ -754,6 +817,7 @@ impl Helper {
     pub(super) fn call_tick(&mut self) {
         let now = Instant::now();
         self.voice_tick(now);
+        self.video_tick(now);
         let Some(call) = &self.calls.current else {
             return;
         };
@@ -853,6 +917,10 @@ impl Helper {
             "speaking": speaking,
             "outcome": outcome,
         });
+        let sharing = call.vid.sharing();
+        payload["camera"] = json!(sharing[0]);
+        payload["screen"] = json!(sharing[1]);
+        payload["videos"] = json!(self.video_offers());
         if let Some((space, channel)) = voice {
             payload["space"] = json!(hex(&space));
             payload["channel"] = json!(hex(&channel));
@@ -906,6 +974,7 @@ impl Helper {
             seen: HashMap::new(),
             #[cfg(feature = "audio")]
             media: None,
+            vid: Vid::default(),
         });
         self.call_media()?;
         self.calls.last_voice_state = Some(Instant::now());
@@ -1062,15 +1131,24 @@ impl Helper {
         let Some(call) = &self.calls.current else {
             return HashMap::new();
         };
-        let owner = |device: &[u8; 32]| match call.stage {
+        (call.devices.iter())
+            .filter_map(|d| {
+                Some((
+                    *d,
+                    *self.calls.volumes.get(&self.owner(call, d)?.to_bytes())?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Whose a device in `call` is.
+    fn owner(&self, call: &Call, device: &[u8; 32]) -> Option<MeshId> {
+        match call.stage {
             Stage::Voice { space, channel } => (self.calls.voice.get(&(space, channel)))
                 .and_then(|m| m.get(device))
                 .map(|(id, ..)| *id),
             _ => Some(call.with),
-        };
-        (call.devices.iter())
-            .filter_map(|d| Some((*d, *self.calls.volumes.get(&owner(d)?.to_bytes())?)))
-            .collect()
+        }
     }
 
     /// Tells the current call's media the volumes (A6).
@@ -1233,6 +1311,315 @@ fn emit_level(level: f32, open: bool) {
 #[cfg(feature = "audio")]
 fn emit_fx(state: serde_json::Value) {
     emit("meshFx", state);
+}
+
+/// A call's video (SPEC-video).
+impl Helper {
+    /// What the others in the call offer, for `meshCall`.
+    fn video_offers(&self) -> Vec<serde_json::Value> {
+        let Some(call) = &self.calls.current else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (device, (tracks, _)) in &call.vid.offers {
+            let Some(who) = self.owner(call, device) else {
+                continue;
+            };
+            for track in [0u8, 1] {
+                if tracks[usize::from(track)] {
+                    out.push(json!({
+                        "who": who.to_string(),
+                        "track": if track == 1 { "screen" } else { "camera" },
+                        "watching": call.vid.watching.contains(&(*device, track)),
+                        "full": call.vid.full.contains(&(*device, track)),
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    /// A video control message from a device in the call.
+    fn video_heard(&mut self, id: MeshId, device: [u8; 32], msg: CallMsg) {
+        let Some(call) = self.calls.current.as_mut() else {
+            return;
+        };
+        if msg.call() != call.id || !call.devices.contains(&device) {
+            return;
+        }
+        match msg {
+            CallMsg::Video { camera, screen, .. } => {
+                let now = [camera, screen];
+                let was = (call.vid.offers.insert(device, (now, Instant::now())))
+                    .map_or([false; 2], |o| o.0);
+                for track in [0u8, 1] {
+                    if was[usize::from(track)] && !now[usize::from(track)] {
+                        self.video_unwatch(device, track);
+                    }
+                }
+                if was != now {
+                    self.emit_call(None);
+                }
+            }
+            CallMsg::Watch { track, on, .. } => {
+                #[cfg(feature = "video")]
+                if let Some(e) = &call.vid.engine
+                    && !e.watch(device, track, on)
+                {
+                    let call = call.id;
+                    self.call_send(&[(id, device)], CallMsg::Full { call, track });
+                }
+                let _ = (id, track, on);
+            }
+            CallMsg::Keyframe { track, .. } => {
+                #[cfg(feature = "video")]
+                if let Some(e) = &call.vid.engine {
+                    e.keyframe(track);
+                }
+                let _ = track;
+            }
+            CallMsg::Full { track, .. } => {
+                call.vid.full.insert((device, track));
+                self.video_unwatch(device, track);
+                self.emit_call(None);
+            }
+            _ => {}
+        }
+    }
+
+    /// We stop watching a device's track: its tile goes.
+    fn video_unwatch(&mut self, device: [u8; 32], track: u8) {
+        let Some(call) = self.calls.current.as_ref() else {
+            return;
+        };
+        let who = self.owner(call, &device);
+        let Some(call) = self.calls.current.as_mut() else {
+            return;
+        };
+        if !call.vid.watching.remove(&(device, track)) {
+            return;
+        }
+        #[cfg(feature = "video")]
+        if let Some(e) = &call.vid.engine {
+            e.want(device, track, false);
+        }
+        if let Some(who) = who {
+            let label = if track == 1 {
+                format!("{who}:screen")
+            } else {
+                who.to_string()
+            };
+            emit("meshVideoEnded", json!({ "track": label }));
+        }
+    }
+
+    /// Every second: offers unheard for 15 s go, as do devices that left;
+    /// ours goes out again every 5 s, and at once when it changes.
+    fn video_tick(&mut self, now: Instant) {
+        let Some(call) = self.calls.current.as_ref() else {
+            return;
+        };
+        if !matches!(call.stage, Stage::Live { .. } | Stage::Voice { .. }) {
+            return;
+        }
+        let owners: HashMap<[u8; 32], MeshId> = (call.devices.iter())
+            .filter_map(|d| Some((*d, self.owner(call, d)?)))
+            .collect();
+        let gone: Vec<([u8; 32], u8)> = (call.vid.watching.iter())
+            .filter(|(d, t)| {
+                !owners.contains_key(d)
+                    || call.vid.offers.get(d).is_none_or(|(o, at)| {
+                        !o[usize::from(*t)] || now.duration_since(*at) > LOST_AFTER
+                    })
+            })
+            .copied()
+            .collect();
+        let mut changed = !gone.is_empty();
+        for (d, t) in gone {
+            self.video_unwatch(d, t);
+        }
+        let Some(call) = self.calls.current.as_mut() else {
+            return;
+        };
+        let before = call.vid.offers.len();
+        call.vid
+            .offers
+            .retain(|d, (_, at)| owners.contains_key(d) && now.duration_since(*at) <= LOST_AFTER);
+        changed |= call.vid.offers.len() != before;
+        #[cfg(feature = "video")]
+        if let Some(e) = &call.vid.engine {
+            e.set_peers(owners.iter().map(|(d, id)| (*d, id.to_string())).collect());
+        }
+        let sharing = call.vid.sharing();
+        let (offered, at) = call.vid.offered;
+        let again =
+            sharing.iter().any(|s| *s) && at.is_none_or(|t| now.duration_since(t) >= KEEP_EVERY);
+        if sharing != offered || again {
+            call.vid.offered = (sharing, Some(now));
+            let msg = CallMsg::Video {
+                call: call.id,
+                camera: sharing[0],
+                screen: sharing[1],
+            };
+            let to: Vec<(MeshId, [u8; 32])> = owners.iter().map(|(d, id)| (*id, *d)).collect();
+            self.call_send(&to, msg);
+            changed |= sharing != offered;
+        }
+        if changed {
+            self.emit_call(None);
+        }
+    }
+
+    #[cfg(not(feature = "video"))]
+    fn video_command(&mut self, _: &str, _: &[String]) -> Result<(), Fail> {
+        Err(Fail(
+            "unavailable",
+            "this Mesh was built without video".into(),
+        ))
+    }
+
+    /// `callCamera [on|off, camera]`, `callScreen [source|"", fps]`,
+    /// `callWatch [id, camera|screen, on|off]` and `videoSources`.
+    #[cfg(feature = "video")]
+    fn video_command(&mut self, func: &str, args: &[String]) -> Result<(), Fail> {
+        use crate::video::{CAMERA, Quality, SCREEN};
+        let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+        if func == "videoSources" {
+            tokio::task::spawn_blocking(|| {
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD;
+                let cameras: Vec<_> = (mesh_media::list_cameras().into_iter())
+                    .map(|c| json!({ "id": c.id, "name": c.name }))
+                    .collect();
+                let screens: Vec<_> = (mesh_media::list_sources().into_iter())
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "name": s.name,
+                            "kind": s.kind.as_str(),
+                            "thumbnail": b64.encode(&s.thumbnail_jpeg),
+                        })
+                    })
+                    .collect();
+                emit(
+                    "meshVideoSources",
+                    json!({ "cameras": cameras, "screens": screens }),
+                );
+            });
+            return Ok(());
+        }
+        self.video_engine()?;
+        match func {
+            "callCamera" | "callScreen" => {
+                let (track, id, q, on) = if func == "callCamera" {
+                    (CAMERA, arg(1), Quality::CAMERA, arg(0) == "on")
+                } else {
+                    let q = Quality::screen(arg(1).parse().unwrap_or(15));
+                    (SCREEN, arg(0), q, !arg(0).is_empty())
+                };
+                let id = id.to_owned();
+                let open: crate::video::Open = Box::new(move || {
+                    let opts = mesh_media::Opts {
+                        fps: q.fps,
+                        max_width: q.width,
+                    };
+                    let capture = if track == CAMERA {
+                        mesh_media::Capture::camera(&id, opts)
+                    } else {
+                        mesh_media::Capture::source(&id, opts)
+                    };
+                    capture.map_err(|e| e.to_string())
+                });
+                let engine = (self.calls.current.as_mut()).and_then(|c| c.vid.engine.as_mut());
+                if let Some(engine) = engine {
+                    engine.share(track, on.then_some((open, q)));
+                }
+            }
+            _ => {
+                let who = parse_id(arg(0))?;
+                let track = crate::video::parse_track(arg(1))
+                    .ok_or_else(|| Fail("bad-args", "camera or screen".into()))?;
+                let on = arg(2) == "on";
+                let call = (self.calls.current.as_ref())
+                    .ok_or_else(|| Fail("unavailable", "there's no call".into()))?;
+                let devices: Vec<[u8; 32]> = (call.devices.iter())
+                    .filter(|d| self.owner(call, d) == Some(who))
+                    .filter(|d| {
+                        !on || (call.vid.offers.get(*d)).is_some_and(|(o, _)| o[usize::from(track)])
+                    })
+                    .copied()
+                    .collect();
+                let msg = CallMsg::Watch {
+                    call: call.id,
+                    track,
+                    on,
+                };
+                for device in &devices {
+                    if !on {
+                        self.video_unwatch(*device, track);
+                    } else if let Some(call) = self.calls.current.as_mut() {
+                        call.vid.full.remove(&(*device, track));
+                        call.vid.watching.insert((*device, track));
+                        if let Some(e) = &call.vid.engine {
+                            e.want(*device, track, true);
+                        }
+                    }
+                }
+                let to: Vec<(MeshId, [u8; 32])> = devices.iter().map(|d| (who, *d)).collect();
+                self.call_send(&to, msg);
+            }
+        }
+        // Our offer goes out on the next tick.
+        self.emit_call(None);
+        Ok(())
+    }
+
+    /// The live call's video, started on first use.
+    #[cfg(feature = "video")]
+    fn video_engine(&mut self) -> Result<(), Fail> {
+        use base64::Engine as _;
+        let Some(net) = &self.net else {
+            return Err(Fail("unavailable", "not connected".into()));
+        };
+        let nodes = self.call_nodes(net);
+        let Some(call) = self.calls.current.as_mut() else {
+            return Err(Fail("unavailable", "there's no call".into()));
+        };
+        if !matches!(call.stage, Stage::Live { .. } | Stage::Voice { .. }) {
+            return Err(Fail("unavailable", "the call hasn't started".into()));
+        }
+        if call.vid.engine.is_some() {
+            return Ok(());
+        }
+        let show: crate::video::Show = Arc::new(|track, local, jpeg| {
+            if jpeg.is_empty() {
+                emit("meshVideoEnded", json!({ "track": track }));
+            } else {
+                let jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg);
+                emit(
+                    "meshVideo",
+                    json!({ "track": track, "local": local, "jpeg": jpeg }),
+                );
+            }
+        });
+        let (asker, id) = (nodes.clone(), call.id);
+        let runtime = tokio::runtime::Handle::current();
+        let ask: crate::video::AskKey = Arc::new(move |device, track| {
+            let Some(addr) = MeshAddr::from_device(&device) else {
+                return;
+            };
+            let (node, msg) = (asker.clone(), CallMsg::Keyframe { call: id, track });
+            runtime.spawn(async move {
+                send_to(&node, &addr, &msg).await;
+            });
+        });
+        let engine = crate::video::Video::start(nodes, call.id, show, ask);
+        if let Some(m) = &call.media {
+            m.set_video(Some(engine.inbox()));
+        }
+        call.vid.engine = Some(engine);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

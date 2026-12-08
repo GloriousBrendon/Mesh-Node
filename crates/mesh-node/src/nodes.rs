@@ -149,6 +149,13 @@ impl Nodes {
         }
     }
 
+    /// Whether `device` is reached on the direct node now, not through a
+    /// relay (SPEC-video V6).
+    #[cfg(feature = "video")]
+    pub fn is_direct(&self, device: &[u8; 32]) -> bool {
+        MeshAddr::from_device(device).is_some_and(|a| self.pick(&a).is_some())
+    }
+
     /// The next datagram from either node.
     #[cfg_attr(not(feature = "audio"), allow(dead_code))]
     pub async fn next_datagram(&self) -> Option<(Peer, Vec<u8>)> {
