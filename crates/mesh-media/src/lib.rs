@@ -313,7 +313,12 @@ impl H264Encoder {
     /// One frame as an Annex-B access unit (SPS and PPS come with each keyframe).
     pub fn encode(&mut self, frame: &Frame, force_keyframe: bool) -> Result<Vec<u8>> {
         let (w, h) = (frame.width as usize, frame.height as usize);
-        if w % 2 != 0 || h % 2 != 0 || w == 0 || h == 0 || frame.rgba.len() != w * h * 4 {
+        if !w.is_multiple_of(2)
+            || !h.is_multiple_of(2)
+            || w == 0
+            || h == 0
+            || frame.rgba.len() != w * h * 4
+        {
             bail!("bad frame: {w}x{h}, {} bytes", frame.rgba.len());
         }
         let rgba = RgbaSliceU8::new(&frame.rgba, (w, h));

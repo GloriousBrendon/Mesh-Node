@@ -426,7 +426,7 @@ impl Grab for Cam {
 /// Packed 4:2:2 (Y0 U Y1 V) to RGBA, BT.601 limited range.
 fn yuyv_to_rgba(yuyv: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     let row = w * 2;
-    if w % 2 != 0 || yuyv.len() < row * h {
+    if !w.is_multiple_of(2) || yuyv.len() < row * h {
         return None;
     }
     let mut out = Vec::with_capacity(w * h * 4);
