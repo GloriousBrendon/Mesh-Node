@@ -801,7 +801,7 @@ impl Helper {
         self.space_view = Some((*space, *channel));
         emit(
             "meshSpaceMessages",
-            json!({ "space": hex16(space), "channel": hex16(channel), "events": events, "more": more }),
+            json!({ "space": hex16(space), "channel": self.channel_text(space, channel), "events": events, "more": more }),
         );
         Ok(())
     }
@@ -873,6 +873,33 @@ impl Helper {
             "meshSpaceTyping",
             json!({ "space": hex16(&space), "channel": hex16(&channel), "who": [id.to_string()] }),
         );
+    }
+
+    /// A channel argument: a channel's ID, or a thread's as `parent/root`
+    /// (SPEC-threads TH4), opened so its lines show and go as its own.
+    fn channel_arg(&mut self, space: &SpaceId, text: &str) -> Result<ChannelId, Fail> {
+        match text.split_once('/') {
+            Some((parent, root)) => {
+                let (parent, root) = (parse16(parent, "channel")?, parse16(root, "message")?);
+                Ok(self.space_mut(space)?.open_thread(parent, root))
+            }
+            None => parse16(text, "channel"),
+        }
+    }
+
+    /// A channel as the app names it: its ID, or a thread's `parent/root`.
+    fn channel_text(&mut self, space: &SpaceId, channel: &ChannelId) -> String {
+        match self.space_mut(space).ok().and_then(|h| h.thread(channel)) {
+            Some((parent, root)) => format!("{}/{}", hex16(&parent), hex16(&root)),
+            None => hex16(channel),
+        }
+    }
+
+    /// The channel whose posting rights a channel's lines need: a thread's
+    /// parent's (SPEC-threads TH3), else its own.
+    fn parent_of(&mut self, space: &SpaceId, channel: &ChannelId) -> ChannelId {
+        (self.space_mut(space).ok().and_then(|h| h.thread(channel)))
+            .map_or(*channel, |(parent, _)| parent)
     }
 
     /// Who wrote a line in a channel; not found if it isn't there.
@@ -1325,12 +1352,14 @@ impl Helper {
                     answers[frame] = dm::FAILED;
                     continue;
                 };
-                let posting = match &event.body {
-                    SpaceBody::Post { channel, .. } | SpaceBody::Edit { channel, .. } => {
-                        Some(channel)
+                let posting = match mesh_dm::space_store::inner(&event.body) {
+                    SpaceBody::Post { .. } | SpaceBody::Edit { .. } => {
+                        // A thread's line posts in its parent (SPEC-threads TH3).
+                        mesh_dm::space_store::channel_of(&event.body)
                     }
                     _ => None,
                 };
+                let posting = posting.as_ref();
                 let member = v.state.members.contains_key(&author.person);
                 if !member || posting.is_some_and(|c| !v.state.may_post(&author.person, c)) {
                     self.space_counts.keep(if member {
@@ -1368,7 +1397,7 @@ impl Helper {
                         recount |= matches!(event.body, SpaceBody::Read { .. });
                         // The open channel shows every line, edit, delete
                         // and reaction as it comes.
-                        let channel = mesh_dm::space_store::channel_of(&event.body);
+                        let channel = mesh_dm::space_store::view_of(&event.body);
                         if let Some(c) = channel.filter(|c| self.space_view == Some((space, *c))) {
                             let _ = self.emit_channel(&space, &c);
                         }
@@ -2040,10 +2069,10 @@ impl Helper {
             }
             "spaceSendFile" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let me = self.me_sender()?.person;
                 let v = self.space_mut(&space)?.version().ok_or_else(not_found)?;
-                if !v.state.may_post(&me, &channel) && !self.unchecked() {
+                if !v.state.may_post(&me, &self.parent_of(&space, &channel)) && !self.unchecked() {
                     return Err(not_allowed());
                 }
                 // ponytail: kept under the Space's ID as a group's would be; a Where::Space if blobs need telling apart.
@@ -2061,7 +2090,7 @@ impl Helper {
             }
             "spaceFetch" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let message = parse16(arg(2)?, "message")?;
                 let index: usize = (arg(3)?.parse())
                     .map_err(|_| Fail("bad-args", "that isn't an attachment".to_owned()))?;
@@ -2166,12 +2195,12 @@ impl Helper {
             "spaceReportDismiss" => self.report_dismiss(args)?,
             "spaceTyping" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 self.space_send_typing(&space, &channel)?;
             }
             "spaceRead" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let up_to = parse16(arg(2)?, "message")?;
                 self.line_author(&space, &channel, &up_to)?;
                 let (key, cert) = self.signing()?;
@@ -2183,7 +2212,7 @@ impl Helper {
             }
             "spaceEdit" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let target = parse16(arg(2)?, "message")?;
                 let me = self.me_sender()?.person;
                 // The author's own only, as in a DM.
@@ -2199,7 +2228,7 @@ impl Helper {
             }
             "spaceReact" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let target = parse16(arg(2)?, "message")?;
                 self.line_author(&space, &channel, &target)?;
                 let body = SpaceBody::React {
@@ -2212,7 +2241,7 @@ impl Helper {
             }
             "spacePin" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let target = parse16(arg(2)?, "message")?;
                 self.line_author(&space, &channel, &target)?;
                 // The owner's or an admin's (SPEC-pins PN3).
@@ -2230,10 +2259,10 @@ impl Helper {
             }
             "spacePoll" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let me = self.me_sender()?.person;
                 let v = self.space_mut(&space)?.version().ok_or_else(not_found)?;
-                if !v.state.may_post(&me, &channel) && !self.unchecked() {
+                if !v.state.may_post(&me, &self.parent_of(&space, &channel)) && !self.unchecked() {
                     return Err(not_allowed());
                 }
                 let (text, extra) = dm::poll(
@@ -2262,7 +2291,7 @@ impl Helper {
             }
             "spaceVote" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let target = parse16(arg(2)?, "message")?;
                 self.line_author(&space, &channel, &target)?;
                 let body = SpaceBody::Vote {
@@ -2274,7 +2303,7 @@ impl Helper {
             }
             "spaceSearch" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let query = arg(2)?;
                 let history = self.space_mut(&space)?;
                 let (all, _) =
@@ -2282,12 +2311,49 @@ impl Helper {
                 let (total, events) = dm::found(&all, query);
                 emit(
                     "meshFound",
-                    json!({ "space": hex16(&space), "channel": hex16(&channel), "query": query, "total": total, "events": events }),
+                    json!({ "space": hex16(&space), "channel": self.channel_text(&space, &channel), "query": query, "total": total, "events": events }),
+                );
+            }
+            // A channel's threads this device holds (SPEC-threads TH5).
+            "spaceThreads" => {
+                let space = parse16(arg(0)?, "Space")?;
+                let channel = parse16(arg(1)?, "channel")?;
+                let now = now_ms();
+                let history = self.space_mut(&space)?;
+                let threads = (history.threads_of(&channel, now)).map_err(space_fail)?;
+                let roots = (history.channel(&channel, now))
+                    .map_err(space_fail)?
+                    .messages();
+                let mut list = Vec::new();
+                for (id, root) in &threads {
+                    let first = roots.iter().find(|m| m.id == *root);
+                    let (text, from) = first.map_or((String::new(), None), |m| {
+                        (m.text.to_owned(), Some(m.author))
+                    });
+                    let name: String = text.chars().take(60).collect();
+                    list.push((*id, *root, name, from));
+                }
+                drop(roots);
+                let mut out = Vec::new();
+                for (id, root, name, from) in list {
+                    let (lines, _) = (self.space_mut(&space)?.page(&id, None, usize::MAX, now))
+                        .map_err(space_fail)?;
+                    out.push(json!({
+                        "channel": format!("{}/{}", hex16(&channel), hex16(&root)),
+                        "name": name,
+                        "from": from.and_then(|p| MeshId::from_bytes(&p).ok()).map(|p| p.to_string()),
+                        "lines": lines.len(),
+                        "last": lines.last().map_or(0, |l| l.time),
+                    }));
+                }
+                emit(
+                    "meshSpaceThreads",
+                    json!({ "space": hex16(&space), "channel": hex16(&channel), "threads": out }),
                 );
             }
             "spacePins" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let history = self.space_mut(&space)?;
                 let (all, _) =
                     (history.page(&channel, None, usize::MAX, now_ms())).map_err(space_fail)?;
@@ -2297,12 +2363,12 @@ impl Helper {
                     .collect();
                 emit(
                     "meshPins",
-                    json!({ "space": hex16(&space), "channel": hex16(&channel), "events": events }),
+                    json!({ "space": hex16(&space), "channel": self.channel_text(&space, &channel), "events": events }),
                 );
             }
             "spaceDelete" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let target = parse16(arg(2)?, "message")?;
                 let me = self.me_sender()?.person;
                 let v = self.space_mut(&space)?.version().ok_or_else(not_found)?;
@@ -2346,10 +2412,10 @@ impl Helper {
                     _ => None,
                 };
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let me = self.me_sender()?.person;
                 let v = self.space_mut(&space)?.version().ok_or_else(not_found)?;
-                if !v.state.may_post(&me, &channel) && !self.unchecked() {
+                if !v.state.may_post(&me, &self.parent_of(&space, &channel)) && !self.unchecked() {
                     return Err(not_allowed());
                 }
                 // [reply to, or empty] [mentioned member ID or @everyone]...
@@ -2474,7 +2540,7 @@ impl Helper {
             }
             "spaceOpen" => {
                 let space = parse16(arg(0)?, "Space")?;
-                let channel = parse16(arg(1)?, "channel")?;
+                let channel = self.channel_arg(&space, arg(1)?)?;
                 let before = (args.get(2)).map(|b| parse16(b, "message")).transpose()?;
                 self.emit_channel_page(&space, &channel, before)?;
             }

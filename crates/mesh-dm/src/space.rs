@@ -141,6 +141,22 @@ pub enum SpaceBody {
         target: EventId,
         extra: crate::event::Extra,
     },
+    /// A line of the thread on `root`, a line of `parent` (SPEC-threads):
+    /// any line body but a change, its `channel` the thread's
+    /// (`thread_id`). Stored with the parent's lines, so it syncs and is
+    /// pulled as history with them. Last: an older engine can't read it and
+    /// drops it, and the chain never holds it.
+    Thread {
+        parent: ChannelId,
+        root: EventId,
+        body: Box<SpaceBody>,
+    },
+}
+
+/// A thread's channel: its parent's and its root line's (SPEC-threads TH1).
+pub fn thread_id(parent: &ChannelId, root: &EventId) -> ChannelId {
+    let key = blake3::derive_key("mesh/v1/space-thread", &[&parent[..], &root[..]].concat());
+    key[..16].try_into().expect("16 bytes")
 }
 
 /// A change to a Space, naming the change it follows (S7).
@@ -370,7 +386,20 @@ impl SpaceEvent {
         if self.signature.len() > 64 || self.cert.len() > MAX_CERT_LEN {
             return Err(EventError::Malformed);
         }
-        match &self.body {
+        // A thread's line: a line body for that thread, checked as one.
+        let body = match &self.body {
+            SpaceBody::Thread { parent, root, body } => {
+                let channel = crate::space_store::channel_of(body);
+                if matches!(**body, SpaceBody::Change(_) | SpaceBody::Thread { .. })
+                    || channel != Some(thread_id(parent, root))
+                {
+                    return Err(EventError::Malformed);
+                }
+                body.as_ref()
+            }
+            body => body,
+        };
+        match body {
             SpaceBody::Post {
                 text: t,
                 attachments,
@@ -423,6 +452,7 @@ impl SpaceEvent {
             SpaceBody::Vote { choices, .. } => crate::event::check_choices(choices)?,
             SpaceBody::Extra { extra, .. } => crate::event::check_extra(extra)?,
             SpaceBody::Delete { .. } | SpaceBody::Read { .. } | SpaceBody::Pin { .. } => {}
+            SpaceBody::Thread { .. } => return Err(EventError::Malformed),
         }
         Ok(())
     }
@@ -870,6 +900,8 @@ pub enum Refused {
 fn posting_in(body: &SpaceBody) -> Option<&ChannelId> {
     match body {
         SpaceBody::Post { channel, .. } | SpaceBody::Edit { channel, .. } => Some(channel),
+        // A thread's line: posting in its parent (SPEC-threads TH3).
+        SpaceBody::Thread { parent, body, .. } => posting_in(body).map(|_| parent),
         _ => None,
     }
 }

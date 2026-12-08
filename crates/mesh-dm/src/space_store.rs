@@ -119,6 +119,9 @@ pub struct SpaceHistory {
     change_files: ChatFiles,
     /// Channels read so far: their files and what they show.
     channels: HashMap<ChannelId, (ChatFiles, Chat)>,
+    /// Threads seen or opened: a thread's channel → its parent and root
+    /// line (SPEC-threads). Their lines sit in the parent's files.
+    threads: HashMap<ChannelId, (ChannelId, EventId)>,
     /// Each loaded channel's posts that mention us (S12).
     mentioned: HashMap<ChannelId, HashSet<EventId>>,
     /// Deleted events, by channel, so a late copy stays out (dm D3).
@@ -161,6 +164,7 @@ impl SpaceHistory {
             log: Log::default(),
             chain: Chain::default(),
             channels: HashMap::new(),
+            threads: HashMap::new(),
             mentioned: HashMap::new(),
             deleted: HashMap::new(),
             places: Vec::new(),
@@ -270,22 +274,32 @@ impl SpaceHistory {
                     (CHANGES, true, false)
                 }
                 body => {
+                    // Stored in `channel`, shown in `shown` (a thread's own).
                     let channel = channel_of(body).expect("not a change");
-                    let dm = to_dm(&event).expect("not a change");
+                    let shown = view_of(body).expect("not a change");
+                    let Some(dm) = to_dm(&event) else {
+                        taken.push(Taken::Ignored);
+                        continue;
+                    };
+                    if let SpaceBody::Thread { parent, root, .. } = body {
+                        self.threads.insert(shown, (*parent, *root));
+                    }
                     if std::mem::take(&mut moderators_stale) {
                         self.refresh_moderators();
                     }
+                    // The parent's files take the record.
                     self.load(&channel, now)?;
-                    let (_, view) = self.channels.get_mut(&channel).expect("loaded");
+                    self.load(&shown, now)?;
+                    let (_, view) = self.channels.get_mut(&shown).expect("loaded");
                     let t = view.take_received(from, dm, now, received);
                     if !matches!(t, Taken::Shown | Taken::Waiting) {
                         taken.push(t);
                         continue;
                     }
                     if self.mentions_me(&event, &from.person) {
-                        self.mentioned.entry(channel).or_default().insert(event.id);
+                        self.mentioned.entry(shown).or_default().insert(event.id);
                     }
-                    let private = matches!(body, SpaceBody::Read { .. });
+                    let private = matches!(inner(body), SpaceBody::Read { .. });
                     (channel_key(&self.space, &channel), false, private)
                 }
             };
@@ -358,6 +372,34 @@ impl SpaceHistory {
             .filter(|(_, m)| m.role >= Role::Admin)
             .map(|(p, _)| *p)
             .collect()
+    }
+
+    /// Opens the thread on `root` in `parent` (SPEC-threads): its channel.
+    pub fn open_thread(&mut self, parent: ChannelId, root: EventId) -> ChannelId {
+        let id = crate::space::thread_id(&parent, &root);
+        self.threads.insert(id, (parent, root));
+        id
+    }
+
+    /// A thread's parent and root line, if `channel` is a thread's.
+    pub fn thread(&self, channel: &ChannelId) -> Option<(ChannelId, EventId)> {
+        self.threads.get(channel).copied()
+    }
+
+    /// The threads on `parent`'s lines this device holds: each one's
+    /// channel and root line.
+    pub fn threads_of(
+        &mut self,
+        parent: &ChannelId,
+        now: u64,
+    ) -> Result<Vec<(ChannelId, EventId)>, HistoryError> {
+        self.load(parent, now)?;
+        let mut all: Vec<(ChannelId, EventId)> = (self.threads.iter())
+            .filter(|(_, (p, _))| p == parent)
+            .map(|(id, (_, root))| (*id, *root))
+            .collect();
+        all.sort();
+        Ok(all)
     }
 
     /// A channel as it shows: all of it, read the first time.
@@ -544,11 +586,22 @@ impl SpaceHistory {
                 (seq, ours + 1)
             }
             body => {
-                let channel = channel_of(body).expect("not a change");
+                let channel = view_of(body).expect("not a change");
                 self.load(&channel, now)?;
                 let view = &self.channels[&channel].1;
                 (view.next_seq(&me.device, now), view.next_n(&me.device))
             }
+        };
+        // A line for an open thread goes as the thread's (SPEC-threads TH2).
+        let body = match view_of(&body).and_then(|c| self.threads.get(&c)) {
+            Some(&(parent, root)) if !matches!(body, SpaceBody::Thread { .. }) => {
+                SpaceBody::Thread {
+                    parent,
+                    root,
+                    body: Box::new(body),
+                }
+            }
+            _ => body,
         };
         let mut id = [0u8; 16];
         getrandom::fill(&mut id)
@@ -615,7 +668,12 @@ impl SpaceHistory {
         if self.channels.contains_key(channel) {
             return Ok(());
         }
-        let key = channel_key(&self.space, channel);
+        // A thread reads its parent's files, keeping its own lines.
+        let (from_channel, thread) = match self.threads.get(channel) {
+            Some(&(parent, root)) => (parent, Some(root)),
+            None => (*channel, None),
+        };
+        let key = channel_key(&self.space, &from_channel);
         let mut files = self.store.open(&key)?;
         let mut view = Chat::new(self.me.person);
         view.set_moderators(self.moderators());
@@ -633,6 +691,16 @@ impl SpaceHistory {
                     person: stored.person,
                     device: stored.device,
                 };
+                match (&event.body, thread) {
+                    (SpaceBody::Thread { parent, root, .. }, None) => {
+                        let id = crate::space::thread_id(parent, root);
+                        self.threads.insert(id, (*parent, *root));
+                        continue;
+                    }
+                    (SpaceBody::Thread { root, .. }, Some(want)) if *root == want => {}
+                    (_, Some(_)) => continue,
+                    _ => {}
+                }
                 if self.mentions_me(&event, &from.person) {
                     self.mentioned.entry(*channel).or_default().insert(event.id);
                 }
@@ -804,6 +872,8 @@ fn shares(version: Option<&SpaceVersion>, e: &Entry, n: u64, p: &Person) -> bool
 /// The channel an event is in; `None` for a change.
 pub fn channel_of(body: &SpaceBody) -> Option<ChannelId> {
     match body {
+        // Stored with its parent's lines (SPEC-threads TH2).
+        SpaceBody::Thread { parent, .. } => Some(*parent),
         SpaceBody::Post { channel, .. }
         | SpaceBody::Edit { channel, .. }
         | SpaceBody::Delete { channel, .. }
@@ -816,9 +886,26 @@ pub fn channel_of(body: &SpaceBody) -> Option<ChannelId> {
     }
 }
 
+/// The channel an event shows in: a thread's line in its thread, the rest
+/// where they're stored; `None` for a change.
+pub fn view_of(body: &SpaceBody) -> Option<ChannelId> {
+    match body {
+        SpaceBody::Thread { parent, root, .. } => Some(crate::space::thread_id(parent, root)),
+        body => channel_of(body),
+    }
+}
+
+/// A thread's line's own body; any other body as it is.
+pub fn inner(body: &SpaceBody) -> &SpaceBody {
+    match body {
+        SpaceBody::Thread { body, .. } => body,
+        body => body,
+    }
+}
+
 /// A channel event as dm's `Chat` folds it; `None` for a change.
 fn to_dm(e: &SpaceEvent) -> Option<Event> {
-    let body = match &e.body {
+    let body = match inner(&e.body) {
         SpaceBody::Post {
             text,
             reply_to,
@@ -845,6 +932,7 @@ fn to_dm(e: &SpaceEvent) -> Option<Event> {
             on: *on,
         },
         SpaceBody::Read { up_to, .. } => Body::Read { up_to: *up_to },
+        SpaceBody::Thread { .. } => return None,
         SpaceBody::Pin { target, on, .. } => Body::Pin {
             target: *target,
             on: *on,
@@ -978,6 +1066,67 @@ mod tests {
         assert_eq!(served, m.events[2..]);
         assert!(served.iter().all(|e| e.author().is_some()));
         assert_eq!(back.events(None).unwrap(), m.events[..2]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// SPEC-threads: a thread's lines sit in its parent's files (served as
+    /// its history), show only in the thread, and are found again after a
+    /// reopen; a line sent for an open thread goes as the thread's.
+    #[test]
+    fn threads_live_in_their_parent() {
+        let root = dir("threads");
+        let m = made();
+        let me = sender(&m.o);
+        let mut h = SpaceHistory::open(&root, &KEY, me, m.space).unwrap();
+        for e in &m.events {
+            h.store(e, me, NOW, NOW).unwrap();
+        }
+        let thread = crate::space::thread_id(&m.general, &[3; 16]);
+        let line = SpaceBody::Thread {
+            parent: m.general,
+            root: [3; 16],
+            body: Box::new(SpaceBody::Post {
+                channel: thread,
+                text: "in the thread".into(),
+                reply_to: None,
+                attachments: vec![],
+                mentions: vec![],
+                everyone: false,
+            }),
+        };
+        let e = m.o.event(m.space, 9, NOW, line);
+        assert_eq!(h.store(&e, me, NOW, NOW).unwrap(), Taken::Shown);
+        let texts = |h: &mut SpaceHistory, c: &ChannelId| -> Vec<String> {
+            let chat = h.channel(c, NOW).unwrap();
+            chat.messages().iter().map(|m| m.text.to_owned()).collect()
+        };
+        assert_eq!(texts(&mut h, &m.general), ["one", "two"]);
+        assert_eq!(texts(&mut h, &thread), ["in the thread"]);
+        assert_eq!(h.events(Some(&m.general)).unwrap().len(), 3);
+        // Ours, sent plain for the open thread, goes as its line.
+        let sent = h
+            .send(
+                SpaceBody::Post {
+                    channel: thread,
+                    text: "mine".into(),
+                    reply_to: None,
+                    attachments: vec![],
+                    mentions: vec![],
+                    everyone: false,
+                },
+                &m.o.device,
+                &m.o.cert,
+                NOW + 1,
+            )
+            .unwrap();
+        assert!(matches!(sent.body, SpaceBody::Thread { .. }));
+        drop(h);
+        let mut back = SpaceHistory::open(&root, &KEY, me, m.space).unwrap();
+        assert_eq!(
+            back.threads_of(&m.general, NOW).unwrap(),
+            [(thread, [3; 16])]
+        );
+        assert_eq!(texts(&mut back, &thread), ["in the thread", "mine"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
