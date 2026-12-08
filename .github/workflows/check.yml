@@ -1,17 +1,22 @@
-# Tests, lint, format and the RustSec advisories on every push (audit
-# finding 15). Linux only: Windows minutes cost double on a private repo,
-# and the Windows checkpoints are run by hand.
+# Format and lint on pull requests ("check", which branch protection
+# requires); tests and the RustSec advisories (audit finding 15) on pushes
+# to main and by hand, where they don't block merging. Linux only: Windows
+# minutes cost double on a private repo, and the Windows checkpoints are run
+# by hand.
 name: check
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   check:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -27,6 +32,19 @@ jobs:
           libpipewire-0.3-dev libspa-0.2-dev clang pkg-config
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The same system headers as "check".
+      - run: >
+          sudo apt-get update && sudo apt-get install -y libasound2-dev
+          libpipewire-0.3-dev libspa-0.2-dev clang pkg-config
       - run: cargo test --workspace
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
