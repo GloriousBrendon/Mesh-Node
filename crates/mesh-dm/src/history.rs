@@ -144,6 +144,10 @@ pub struct Shown {
     pub late: bool,
     /// Pinned (SPEC-pins).
     pub pinned: bool,
+    /// Its author's extra: a poll (SPEC-polls).
+    pub extra: Option<crate::event::Extra>,
+    /// Each person's newest vote, by person.
+    pub votes: Vec<(Person, Vec<u8>)>,
     /// The time to show, in milliseconds (D2's clamp).
     pub time: u64,
 }
@@ -961,6 +965,8 @@ impl History {
                             .collect(),
                         late: m.late,
                         pinned: m.pinned,
+                        extra: m.extra.cloned(),
+                        votes: (m.votes.iter()).map(|(p, c)| (*p, c.to_vec())).collect(),
                         time: open.chat.display_time(&m.id).unwrap_or(0),
                     })
                     .collect();
@@ -1024,7 +1030,9 @@ fn target(body: &Body) -> Option<EventId> {
         Body::Edit { target, .. }
         | Body::Delete { target, .. }
         | Body::React { target, .. }
-        | Body::Pin { target, .. } => Some(*target),
+        | Body::Pin { target, .. }
+        | Body::Vote { target, .. }
+        | Body::Extra { target, .. } => Some(*target),
         _ => None,
     }
 }

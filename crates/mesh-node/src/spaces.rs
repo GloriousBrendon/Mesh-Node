@@ -2228,6 +2228,50 @@ impl Helper {
                 };
                 self.space_send_line(&space, &channel, body)?;
             }
+            "spacePoll" => {
+                let space = parse16(arg(0)?, "Space")?;
+                let channel = parse16(arg(1)?, "channel")?;
+                let me = self.me_sender()?.person;
+                let v = self.space_mut(&space)?.version().ok_or_else(not_found)?;
+                if !v.state.may_post(&me, &channel) && !self.unchecked() {
+                    return Err(not_allowed());
+                }
+                let (text, extra) = dm::poll(
+                    arg(2)?,
+                    arg(3)? == "true",
+                    args.get(4..).unwrap_or_default(),
+                )?;
+                let body = SpaceBody::Post {
+                    channel,
+                    text,
+                    reply_to: None,
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    everyone: false,
+                };
+                let (key, cert) = self.signing()?;
+                let target = (self.space_mut(&space)?.send(body, &key, &cert, now_ms()))
+                    .map_err(space_fail)?
+                    .id;
+                let body = SpaceBody::Extra {
+                    channel,
+                    target,
+                    extra,
+                };
+                self.space_send_line(&space, &channel, body)?;
+            }
+            "spaceVote" => {
+                let space = parse16(arg(0)?, "Space")?;
+                let channel = parse16(arg(1)?, "channel")?;
+                let target = parse16(arg(2)?, "message")?;
+                self.line_author(&space, &channel, &target)?;
+                let body = SpaceBody::Vote {
+                    channel,
+                    target,
+                    choices: dm::choices(arg(3)?)?,
+                };
+                self.space_send_line(&space, &channel, body)?;
+            }
             "spacePins" => {
                 let space = parse16(arg(0)?, "Space")?;
                 let channel = parse16(arg(1)?, "channel")?;

@@ -72,6 +72,66 @@ pub enum Body {
         target: EventId,
         on: bool,
     },
+    /// A vote in a poll: the option numbers chosen, none to take it back
+    /// (SPEC-polls PL2). Last, as `Pin`.
+    Vote {
+        target: EventId,
+        choices: Vec<u8>,
+    },
+    /// What a message's author attaches to it (a poll, PL1). Last, as `Pin`.
+    Extra {
+        target: EventId,
+        extra: Extra,
+    },
+}
+
+/// What an author attaches to their message after it: versions without it
+/// show the message alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Extra {
+    Poll {
+        question: String,
+        options: Vec<String>,
+        multi: bool,
+    },
+}
+
+/// A poll's limits (SPEC-polls PL6).
+pub const MAX_POLL_OPTIONS: usize = 10;
+pub const MAX_QUESTION_CHARS: usize = 300;
+pub const MAX_OPTION_CHARS: usize = 100;
+
+/// An extra against its limits.
+pub fn check_extra(extra: &Extra) -> Result<(), EventError> {
+    match extra {
+        Extra::Poll {
+            question, options, ..
+        } => {
+            if question.chars().count() > MAX_QUESTION_CHARS {
+                return Err(EventError::TooLong("question"));
+            }
+            if options.len() > MAX_POLL_OPTIONS {
+                return Err(EventError::TooMany("options"));
+            }
+            if options.len() < 2 {
+                return Err(EventError::Malformed);
+            }
+            if options.iter().any(|o| o.chars().count() > MAX_OPTION_CHARS) {
+                return Err(EventError::TooLong("option"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A vote's choices against a poll's limits.
+pub fn check_choices(choices: &[u8]) -> Result<(), EventError> {
+    if choices.len() > MAX_POLL_OPTIONS
+        || choices.iter().any(|c| usize::from(*c) >= MAX_POLL_OPTIONS)
+    {
+        return Err(EventError::TooMany("choices"));
+    }
+    Ok(())
 }
 
 /// A file a message carries (D12).
@@ -260,6 +320,8 @@ impl Event {
                 Change::Rename(name) => long(name, MAX_GROUP_NAME, "group name")?,
                 Change::Add(_) | Change::Remove(_) | Change::Leave => {}
             },
+            Body::Vote { choices, .. } => check_choices(choices)?,
+            Body::Extra { extra, .. } => check_extra(extra)?,
             Body::Delete { .. } | Body::Read { .. } | Body::Pin { .. } => {}
         }
         Ok(())

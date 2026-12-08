@@ -398,6 +398,8 @@ impl SpaceHistory {
                     .collect(),
                 late: m.late,
                 pinned: m.pinned,
+                extra: m.extra.cloned(),
+                votes: (m.votes.iter()).map(|(p, c)| (*p, c.to_vec())).collect(),
                 time: view.display_time(&m.id).unwrap_or(0),
             })
             .collect();
@@ -807,7 +809,9 @@ pub fn channel_of(body: &SpaceBody) -> Option<ChannelId> {
         | SpaceBody::Delete { channel, .. }
         | SpaceBody::React { channel, .. }
         | SpaceBody::Read { channel, .. }
-        | SpaceBody::Pin { channel, .. } => Some(*channel),
+        | SpaceBody::Pin { channel, .. }
+        | SpaceBody::Vote { channel, .. }
+        | SpaceBody::Extra { channel, .. } => Some(*channel),
         SpaceBody::Change(_) => None,
     }
 }
@@ -844,6 +848,16 @@ fn to_dm(e: &SpaceEvent) -> Option<Event> {
         SpaceBody::Pin { target, on, .. } => Body::Pin {
             target: *target,
             on: *on,
+        },
+        SpaceBody::Vote {
+            target, choices, ..
+        } => Body::Vote {
+            target: *target,
+            choices: choices.clone(),
+        },
+        SpaceBody::Extra { target, extra, .. } => Body::Extra {
+            target: *target,
+            extra: extra.clone(),
         },
         SpaceBody::Change(_) => return None,
     };

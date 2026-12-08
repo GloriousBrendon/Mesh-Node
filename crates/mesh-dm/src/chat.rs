@@ -41,6 +41,10 @@ pub struct Message<'a> {
     pub late: bool,
     /// Pinned (SPEC-pins).
     pub pinned: bool,
+    /// Its author's extra: a poll (SPEC-polls).
+    pub extra: Option<&'a crate::event::Extra>,
+    /// Each person's newest vote that chose something, by person.
+    pub votes: Vec<(Person, &'a [u8])>,
 }
 
 /// What became of an event.
@@ -124,6 +128,10 @@ struct Folded {
     reactions: HashMap<(Person, String), (Position, bool)>,
     /// The newest pin or unpin's position, and whether it pins (PN2).
     pin: Option<(Position, bool)>,
+    /// The author's newest extra (SPEC-polls PL1).
+    extra: Option<(Position, crate::event::Extra)>,
+    /// Person → their newest vote's position and choices (PL2).
+    votes: HashMap<Person, (Position, Vec<u8>)>,
 }
 
 impl Chat {
@@ -223,11 +231,15 @@ impl Chat {
             | Body::Delete { target, .. }
             | Body::React { target, .. }
             | Body::Pin { target, .. }
+            | Body::Vote { target, .. }
+            | Body::Extra { target, .. }
                 if self.deleted.contains(target) =>
             {
                 true
             }
-            Body::Edit { target, .. } => author(target).is_some_and(|a| a != from.person),
+            Body::Edit { target, .. } | Body::Extra { target, .. } => {
+                author(target).is_some_and(|a| a != from.person)
+            }
             Body::Pin { .. } => !self.may_pin(from),
             Body::Delete { target, everyone } => {
                 author(target).is_some_and(|a| !self.may_delete(from, a, *everyone))
@@ -325,7 +337,9 @@ impl Chat {
             Body::Edit { target, .. }
             | Body::Delete { target, .. }
             | Body::React { target, .. }
-            | Body::Pin { target, .. } => {
+            | Body::Pin { target, .. }
+            | Body::Vote { target, .. }
+            | Body::Extra { target, .. } => {
                 if self.folded.contains_key(&target) {
                     self.fold(target, id);
                 } else if self.deleted.contains(&target) {
@@ -372,6 +386,20 @@ impl Chat {
                 folded.linked.push(id);
                 if folded.pin.is_none_or(|(old, _)| at > old) {
                     folded.pin = Some((at, on));
+                }
+            }
+            Body::Vote { choices, .. } => {
+                let folded = self.folded.get_mut(&target).expect("folded");
+                folded.linked.push(id);
+                if (folded.votes.get(&by.person)).is_none_or(|(old, _)| at > *old) {
+                    folded.votes.insert(by.person, (at, choices));
+                }
+            }
+            Body::Extra { extra, .. } if by.person == author => {
+                let folded = self.folded.get_mut(&target).expect("folded");
+                folded.linked.push(id);
+                if folded.extra.as_ref().is_none_or(|(old, _)| at > *old) {
+                    folded.extra = Some((at, extra));
                 }
             }
             Body::Delete { everyone, .. } if self.may_delete(&by, author, everyone) => {
@@ -484,6 +512,15 @@ impl Chat {
                 reactions: reactions.into_iter().collect(),
                 late: self.late.contains(id),
                 pinned: folded.pin.is_some_and(|(_, on)| on),
+                extra: folded.extra.as_ref().map(|(_, e)| e),
+                votes: {
+                    let mut votes: Vec<(Person, &[u8])> = (folded.votes.iter())
+                        .filter(|(_, (_, c))| !c.is_empty())
+                        .map(|(p, (_, c))| (*p, c.as_slice()))
+                        .collect();
+                    votes.sort();
+                    votes
+                },
             })
         };
         self.shown
@@ -936,6 +973,51 @@ mod tests {
         assert_eq!(chat.take(BOB, delete(2, 20, 1, false), NOW), Taken::Ignored);
         assert_eq!(chat.take(mine, delete(3, 30, 1, false), NOW), Taken::Shown);
         assert!(chat.messages().is_empty());
+    }
+
+    /// SPEC-polls: only the author attaches a poll; each person's newest
+    /// vote counts, and an empty one takes it back.
+    #[test]
+    fn polls_take_the_authors_extra_and_newest_votes() {
+        use crate::event::Extra;
+        let poll = Extra::Poll {
+            question: "lunch?".into(),
+            options: vec!["pizza".into(), "sushi".into()],
+            multi: false,
+        };
+        let extra = |id: u8, seq: u64| {
+            body(
+                id,
+                seq,
+                Body::Extra {
+                    target: [1; 16],
+                    extra: poll.clone(),
+                },
+            )
+        };
+        let vote = |id: u8, seq: u64, choices: Vec<u8>| {
+            body(
+                id,
+                seq,
+                Body::Vote {
+                    target: [1; 16],
+                    choices,
+                },
+            )
+        };
+        let mut chat = Chat::new(ME);
+        chat.take(ALICE, text(1, 10, 1), NOW);
+        assert_eq!(chat.take(BOB, extra(2, 20), NOW), Taken::Ignored);
+        assert_eq!(chat.messages()[0].extra, None);
+        chat.take(ALICE, extra(3, 30), NOW);
+        assert_eq!(chat.messages()[0].extra, Some(&poll));
+        chat.take(BOB, vote(4, 40, vec![0]), NOW);
+        chat.take(BOB, vote(5, 35, vec![1]), NOW); // older: loses
+        chat.take(ALICE, vote(6, 50, vec![1]), NOW);
+        let votes = chat.messages()[0].votes.clone();
+        assert_eq!(votes, [(ALICE.person, &[1][..]), (BOB.person, &[0][..])]);
+        chat.take(BOB, vote(7, 60, vec![]), NOW);
+        assert_eq!(chat.messages()[0].votes.len(), 1);
     }
 
     /// SPEC-pins: the newest pin wins; in a Space only a moderator's counts.
